@@ -18,7 +18,14 @@ import {
   type DistillHostDeps,
 } from '../lib/distill-host.js'
 
-export const inject = ['connection', 'sessionQuery', 'sessionData', 'sessions']
+export const inject = [
+  'connection',
+  'sessionQuery',
+  'sessionData',
+  'sessions',
+  'workspaceRegistry',
+  'sessionController',
+]
 
 function readOptional<T>(ctx: Context, name: string): T | undefined {
   return (ctx as { get?: (key: string) => unknown }).get?.(name) as T | undefined
