@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createDistillHostHandlers, DISTILL_CREATE_PATH, DISTILL_PREVIEW_PATH } from '../lib/distill-host.js'
+import {
+  createDistillHostHandlers,
+  DISTILL_CREATE_PATH,
+  DISTILL_PREVIEW_PATH,
+  DISTILL_PREVIEW_SESSION_PATH,
+} from '../lib/distill-host.js'
+import {
+  formatDistillPreviewSessionId,
+  isDistillPreviewSessionId,
+} from '../lib/distill-protocol.js'
 
 function makeSourceEvents() {
   return [
@@ -24,10 +33,23 @@ function makeSourceEvents() {
   ]
 }
 
+interface FakeMemoryData {
+  readonly header: Record<string, unknown>
+  readonly inheritedEventCount: number
+  readonly writable: boolean
+  readonly seq: number
+  readonly isEmpty: boolean
+  append(batch: readonly unknown[]): void
+  fork(): Promise<never>
+}
+
 function makeFakeDeps(sessions: Map<string, { header: Record<string, unknown>; events: unknown[]; agentPreset?: string }>) {
   const created: { id: string; meta: Record<string, unknown>; events: unknown[]; steps: string[] }[] = []
+  const previews = new Map<string, { header: Record<string, unknown>; events: unknown[]; detached: boolean; data: FakeMemoryData }>()
+  const previewDetaches: string[] = []
   const attached: { workspaceId: string; sessionId: string }[] = []
   const resolved: string[] = []
+  const stateCalls: { key: string; headerId: string }[] = []
 
   const deps = {
     sessionQuery: {
@@ -55,12 +77,34 @@ function makeFakeDeps(sessions: Map<string, { header: Record<string, unknown>; e
           async close() { record.steps.push('data.close') },
         }
       },
+      getState(data: unknown, key: string) {
+        const headerId = String((data as { header?: { id?: string } }).header?.id ?? '')
+        stateCalls.push({ key, headerId })
+        return { state: 'fake' }
+      },
     },
     sessions: {
+      get(sessionId: string) {
+        const entry = previews.get(sessionId)
+        return entry && !entry.detached ? entry : undefined
+      },
       prepare(data: unknown) {
+        const maybeMem = data as Partial<FakeMemoryData> & { header?: Record<string, unknown> }
+        if (maybeMem.header && maybeMem.writable === true) {
+          const id = String(maybeMem.header.id)
+          const record = { header: maybeMem.header, events: [] as unknown[], detached: false, data: maybeMem as FakeMemoryData }
+          previews.set(id, record)
+          return {
+            id,
+            append(batch: readonly unknown[]) {
+              record.events.push(...batch)
+              maybeMem.append?.(batch)
+              return []
+            },
+          }
+        }
         const record = created.at(-1)!
         record.steps.push('prepare')
-        void data
         return {
           id: record.id,
           append(batch: readonly unknown[]) {
@@ -69,11 +113,22 @@ function makeFakeDeps(sessions: Map<string, { header: Record<string, unknown>; e
           },
         }
       },
-      enter() {
+      enter(session: { readonly id: string }) {
+        const preview = previews.get(session.id)
+        if (preview) {
+          return () => {
+            preview.detached = true
+            previewDetaches.push(session.id)
+          }
+        }
         created.at(-1)!.steps.push('enter')
         return () => { created.at(-1)!.steps.push('detach') }
       },
-      announce() { created.at(-1)!.steps.push('announce') },
+      announce(session: { readonly id: string }) {
+        if (!previews.has(session.id)) {
+          created.at(-1)!.steps.push('announce')
+        }
+      },
       async flush() { created.at(-1)!.steps.push('sessions.flush') },
     },
     workspaceRegistry: {
@@ -91,55 +146,194 @@ function makeFakeDeps(sessions: Map<string, { header: Record<string, unknown>; e
     },
     signal: new AbortController().signal,
   }
-  return { deps, created, attached, resolved }
+  return { deps, created, previews, previewDetaches, attached, resolved, stateCalls }
 }
 
-test('preview and create succeed for ordinary sessions and follow strict teardown order', async () => {
+test('preview mounts an ephemeral in-memory side session and create releases it while persisting only the real session', async () => {
   const store = new Map([
     ['session-ok', { header: { id: 'session-ok', cwd: '/repo', origin: 'user' }, events: makeSourceEvents(), agentPreset: 'standard' }],
   ])
-  const { deps, created, attached, resolved } = makeFakeDeps(store)
-  const { handlePreview, handleCreate } = createDistillHostHandlers(deps)
+  const { deps, created, previews, previewDetaches, attached, resolved, stateCalls } = makeFakeDeps(store)
+  const { handlePreview, handleCreate, isPreviewSession, disposePreviews } = createDistillHostHandlers(deps)
 
-  const previewRes = await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-ok&anchorMessageId=a1&locale=zh`))
+  const previewRes = await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-ok&anchorMessageId=a1&locale=zh&level=outline&throughTurn=1`))
   assert.equal(previewRes.status, 200)
-  const preview = await previewRes.json() as { sourceTitle: string; totalTurns: number; defaultThroughTurn: number; workspaceId: string; agentPreset: string }
+  const preview = await previewRes.json() as {
+    sourceTitle: string
+    totalTurns: number
+    defaultThroughTurn: number
+    workspaceId: string
+    agentPreset: string
+    previewSessionId: string
+    previewLevel: string
+    previewThroughTurn: number
+  }
   assert.equal(preview.sourceTitle, 'Original Chat')
   assert.equal(preview.totalTurns, 1)
   assert.equal(preview.defaultThroughTurn, 1)
   assert.equal(preview.workspaceId, 'ws-1')
   assert.equal(preview.agentPreset, 'standard')
+  assert.equal(preview.previewLevel, 'outline')
+  assert.equal(preview.previewThroughTurn, 1)
+  assert.equal(isDistillPreviewSessionId(preview.previewSessionId), true)
+  assert.equal(isPreviewSession(preview.previewSessionId), true)
+  assert.equal(created.length, 0, 'preview must never call sessionData.create')
+  assert.equal(attached.length, 0, 'preview must never attach to a workspace')
+  assert.equal(resolved.length, 0, 'preview must never call resolveAgent')
+
+  const previewRecord = previews.get(preview.previewSessionId)
+  assert.ok(previewRecord)
+  assert.equal(previewRecord.header.version, 4)
+  assert.equal(previewRecord.header.origin, 'side')
+  assert.equal(previewRecord.header.parentSession, 'session-ok')
+  assert.equal(previewRecord.header.cwd, '/repo')
+  assert.equal(previewRecord.header.agentPreset, 'standard')
+  assert.equal(previewRecord.header.isSeeded, false)
+  assert.equal(previewRecord.detached, false)
+  assert.equal(previewRecord.data.seq, previewRecord.events.length)
+  assert.equal(previewRecord.data.isEmpty, false)
+  await assert.rejects(() => previewRecord.data.fork())
+  // Verify getState delegates with the read-only view.
+  const withGetState = previewRecord.data as unknown as { getState(key: string): unknown }
+  assert.deepEqual(withGetState.getState('title'), { state: 'fake' })
+  assert.deepEqual(stateCalls, [{ key: 'title', headerId: preview.previewSessionId }])
 
   const createRes = await handleCreate(new Request(`http://localhost${DISTILL_CREATE_PATH}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ sessionId: 'session-ok', level: 'summary', throughTurn: 1, title: 'Distilled Chat', workspaceId: 'ws-1' }),
+    body: JSON.stringify({
+      sessionId: 'session-ok',
+      level: 'summary',
+      throughTurn: 1,
+      title: 'Distilled Chat',
+      workspaceId: 'ws-1',
+      previewSessionId: preview.previewSessionId,
+    }),
   }))
   assert.equal(createRes.status, 201)
   const body = await createRes.json() as { ok: true; sessionId: string }
   assert.equal(body.ok, true)
   assert.match(body.sessionId, /^session-/)
+  assert.equal(isDistillPreviewSessionId(body.sessionId), false)
   assert.equal(created.length, 1)
   assert.deepEqual(created[0]!.meta, { cwd: '/repo', agentPreset: 'standard' })
   assert.deepEqual(created[0]!.steps, ['create', 'prepare', 'data.flush', 'enter', 'announce', 'sessions.flush', 'data.close', 'detach'])
   assert.deepEqual(attached, [{ workspaceId: 'ws-1', sessionId: body.sessionId }])
   assert.deepEqual(resolved, [body.sessionId])
+  assert.deepEqual(previewDetaches, [preview.previewSessionId])
+  disposePreviews()
 })
 
-test('preview and create reject invalid params, missing sessions, subagent sessions, and empty sessions', async () => {
+test('preview-session swaps, releases, enforces 8-slot LRU eviction, and disposes remaining sessions', async () => {
+  const store = new Map([
+    ['session-ok', { header: { id: 'session-ok', cwd: '/repo', origin: 'user' }, events: makeSourceEvents() }],
+  ])
+  const { deps, previewDetaches } = makeFakeDeps(store)
+  const { handlePreviewSession, disposePreviews } = createDistillHostHandlers(deps)
+
+  // Mount 9 sessions in sequence; the 9th must evict the 1st.
+  const ids: string[] = []
+  for (let i = 0; i < 9; i += 1) {
+    const res = await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'update',
+        sessionId: 'session-ok',
+        level: i % 2 === 0 ? 'summary' : 'outline',
+        throughTurn: 1,
+        title: `Preview ${i}`,
+      }),
+    }))
+    assert.equal(res.status, 200)
+    const body = await res.json() as { ok: true; previewSessionId: string }
+    ids.push(body.previewSessionId)
+  }
+  assert.equal(ids[0], formatDistillPreviewSessionId(1))
+  assert.equal(ids[7], formatDistillPreviewSessionId(8))
+  assert.equal(previewDetaches.includes(ids[0]!), true, '9th mount must evict oldest active preview')
+
+  // Swap with explicit previousPreviewSessionId detaches the previous slot.
+  const swapRes = await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      action: 'update',
+      sessionId: 'session-ok',
+      level: 'detailed',
+      throughTurn: 1,
+      previousPreviewSessionId: ids[1],
+    }),
+  }))
+  assert.equal(swapRes.status, 200)
+  const swapped = await swapRes.json() as { ok: true; previewSessionId: string }
+  assert.equal(previewDetaches.includes(ids[1]!), true, 'update must release previousPreviewSessionId')
+
+  // Explicit release detaches the swapped session.
+  const relRes = await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'release', previewSessionId: swapped.previewSessionId }),
+  }))
+  assert.equal(relRes.status, 200)
+  assert.equal(previewDetaches.includes(swapped.previewSessionId), true)
+
+  // disposePreviews detaches all remaining active previews.
+  disposePreviews()
+  for (const id of ids) {
+    assert.equal(previewDetaches.includes(id), true, `expected ${id} detached on dispose`)
+  }
+})
+
+test('preview, preview-session, and create reject invalid params, preview sources, missing, subagent, and empty sessions', async () => {
   const store = new Map([
     ['session-sub', { header: { id: 'session-sub', cwd: '/repo', origin: 'subagent' }, events: makeSourceEvents() }],
     ['session-empty', { header: { id: 'session-empty', cwd: '/repo', origin: 'user' }, events: [] }],
   ])
-  const { deps, created } = makeFakeDeps(store)
-  const { handlePreview, handleCreate } = createDistillHostHandlers(deps)
+  const { deps, created, previews } = makeFakeDeps(store)
+  const { handlePreview, handlePreviewSession, handleCreate } = createDistillHostHandlers(deps)
+  const previewId = formatDistillPreviewSessionId(1)
 
   assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}`))).status, 400)
+  assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-empty&level=bogus`))).status, 400)
+  assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-empty&throughTurn=0`))).status, 400)
+  assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=${previewId}`))).status, 400)
   assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=missing`))).status, 404)
   assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-sub`))).status, 403)
 
+  // Empty session returns 200 without mounting a preview session.
+  const emptyPreview = await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-empty`))
+  assert.equal(emptyPreview.status, 200)
+  assert.equal(((await emptyPreview.json()) as { previewSessionId?: string }).previewSessionId, undefined)
+  assert.equal(previews.size, 0)
+
+  assert.equal((await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST', body: '{bad json',
+  }))).status, 400)
+  assert.equal((await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST', body: JSON.stringify({ action: 'nope' }),
+  }))).status, 400)
+  assert.equal((await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST', body: JSON.stringify({ action: 'release', previewSessionId: 'session-not-a-preview' }),
+  }))).status, 400)
+  assert.equal((await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST', body: JSON.stringify({ action: 'update', sessionId: previewId, level: 'summary', throughTurn: 1 }),
+  }))).status, 400)
+  assert.equal((await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST', body: JSON.stringify({ action: 'update', sessionId: 'session-sub', level: 'summary', throughTurn: 1 }),
+  }))).status, 403)
+  assert.equal((await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST', body: JSON.stringify({ action: 'update', sessionId: 'missing', level: 'summary', throughTurn: 1 }),
+  }))).status, 404)
+  assert.equal((await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST', body: JSON.stringify({ action: 'update', sessionId: 'session-empty', level: 'summary', throughTurn: 1 }),
+  }))).status, 409)
+
   assert.equal((await handleCreate(new Request(`http://localhost${DISTILL_CREATE_PATH}`, {
     method: 'POST', body: '{bad json',
+  }))).status, 400)
+  assert.equal((await handleCreate(new Request(`http://localhost${DISTILL_CREATE_PATH}`, {
+    method: 'POST', body: JSON.stringify({ sessionId: previewId, level: 'summary', throughTurn: 1, title: 'x' }),
   }))).status, 400)
   assert.equal((await handleCreate(new Request(`http://localhost${DISTILL_CREATE_PATH}`, {
     method: 'POST', body: JSON.stringify({ sessionId: 'session-empty', level: 'invalid', throughTurn: 1, title: 'x' }),

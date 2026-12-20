@@ -3,7 +3,10 @@
  *
  * Exposes:
  * - `GET /api/dsh-session-distill/preview` — read-only observation returning
- *   per-turn previews and deterministic token estimates across all 3 tiers.
+ *   per-turn previews, deterministic token estimates across all 3 tiers, and
+ *   an ephemeral in-memory preview `Session` (`origin: 'side'`, never persisted).
+ * - `POST /api/dsh-session-distill/preview-session` — swaps or releases the
+ *   ephemeral in-memory preview `Session` when switching tiers/cutpoints or closing.
  * - `POST /api/dsh-session-distill/create` — creates a brand-new V4-valid
  *   native `Session` (`session-<uuid>`) in the same workspace while leaving the
  *   source session untouched.
@@ -22,14 +25,22 @@ import {
 import {
   DISTILL_CREATE_PATH,
   DISTILL_PREVIEW_PATH,
+  DISTILL_PREVIEW_SESSION_PATH,
+  formatDistillPreviewSessionId,
+  isDistillPreviewSessionId,
   parseCreateRequest,
   parsePreviewParams,
+  parsePreviewSessionRequest,
   type DistillCreateResponse,
+  type DistillPreviewSessionResponse,
 } from './distill-protocol.js'
 
-export { DISTILL_CREATE_PATH, DISTILL_PREVIEW_PATH }
+export { DISTILL_CREATE_PATH, DISTILL_PREVIEW_PATH, DISTILL_PREVIEW_SESSION_PATH }
 
 const NO_STORE = { 'Cache-Control': 'private, no-store' } as const
+const MAX_ACTIVE_PREVIEWS = 8
+const PRIMARY_POOL_SLOTS = 8
+const MAX_POOL_SLOT = 0xFFFF
 
 export interface NativeSessionDataHandle {
   flush(): Promise<void>
@@ -54,8 +65,11 @@ export interface DistillHostDeps {
   }
   readonly sessionData: {
     create(sessionId: string, meta: { readonly cwd: string; readonly agentPreset?: string }): Promise<NativeSessionDataHandle>
+    getState?(data: unknown, key: string): unknown
+    getStates?(data: unknown, keys?: unknown): unknown
   }
   readonly sessions: {
+    get?(sessionId: string): unknown
     prepare(data: NativeSessionDataHandle, options: { readonly mode: 'create' }): NativeSessionLike
     enter(session: NativeSessionLike): () => void
     announce(session: NativeSessionLike): void
@@ -69,6 +83,165 @@ export interface DistillHostDeps {
     resolveAgent?(sessionId: string): Promise<unknown>
   }
   readonly signal: AbortSignal
+}
+
+interface EphemeralPreviewHeader {
+  readonly version: 4
+  readonly id: string
+  readonly createdAt: number
+  readonly cwd: string
+  readonly origin: 'side'
+  readonly parentSession: string
+  readonly isSeeded: false
+  readonly agentPreset?: string
+}
+
+/**
+ * Self-contained writable in-memory `SessionData` matching DSH v4 `Session.fromData`
+ * without introducing any runtime `@deepseek-ai/*` dependency.
+ */
+function createMemorySessionData(
+  header: EphemeralPreviewHeader,
+  sessionDataService: DistillHostDeps['sessionData'],
+): NativeSessionDataHandle {
+  const events: unknown[] = []
+  let eventsSnapshot: readonly unknown[] | undefined
+  const slice = (fromSeq = 0, toSeqExclusive = events.length): readonly unknown[] => {
+    if (fromSeq === 0 && toSeqExclusive === events.length) {
+      eventsSnapshot ??= Object.freeze([...events])
+      return eventsSnapshot
+    }
+    return Object.freeze(events.slice(fromSeq, toSeqExclusive))
+  }
+  const rejectFork = (): Promise<never> =>
+    Promise.reject(new Error(`session "${header.id}" in-memory preview data does not implement fork`))
+
+  const view = {
+    get header() { return header },
+    get inheritedEventCount() { return 0 },
+    get seq() { return events.length },
+    get isEmpty() { return events.length === 0 },
+    eventAt(seq: number) { return events[seq] },
+    snapshotEvents: slice,
+    readEvents: (fromSeq?: number, toSeqExclusive?: number) => Promise.resolve(slice(fromSeq, toSeqExclusive)),
+    getState(key: string) { return sessionDataService.getState?.(view, key) },
+    getStates(keys?: unknown) { return sessionDataService.getStates?.(view, keys) },
+    fork: rejectFork,
+  }
+
+  const data = {
+    header,
+    inheritedEventCount: 0,
+    writable: true,
+    get seq() { return events.length },
+    get isEmpty() { return events.length === 0 },
+    eventAt(seq: number) { return events[seq] },
+    snapshotEvents: slice,
+    readEvents: (fromSeq?: number, toSeqExclusive?: number) => Promise.resolve(slice(fromSeq, toSeqExclusive)),
+    readonlyView() { return view },
+    getState(key: string) { return sessionDataService.getState?.(view, key) },
+    getStates(keys?: unknown) { return sessionDataService.getStates?.(view, keys) },
+    append(batch: readonly unknown[]) {
+      for (const event of batch) events.push(event)
+      eventsSnapshot = undefined
+    },
+    flush() { return Promise.resolve() },
+    close() { return Promise.resolve() },
+    fork: rejectFork,
+  }
+  return data
+}
+
+interface ActivePreviewEntry {
+  readonly sessionId: string
+  readonly sourceSessionId: string
+  readonly detach: () => void
+  readonly createdAt: number
+}
+
+function createPreviewSessionPool(deps: DistillHostDeps) {
+  const active = new Map<string, ActivePreviewEntry>()
+  let cursor = 0
+
+  const release = (previewSessionId: string | undefined): void => {
+    if (previewSessionId === undefined) return
+    const entry = active.get(previewSessionId)
+    if (entry === undefined) return
+    active.delete(previewSessionId)
+    entry.detach()
+  }
+
+  const releaseAll = (): void => {
+    const entries = [...active.values()]
+    active.clear()
+    for (const entry of entries) entry.detach()
+  }
+
+  const allocateSlotId = (): string => {
+    for (let offset = 0; offset < PRIMARY_POOL_SLOTS; offset += 1) {
+      const slot = ((cursor + offset) % PRIMARY_POOL_SLOTS) + 1
+      const id = formatDistillPreviewSessionId(slot)
+      if (!active.has(id) && deps.sessions.get?.(id) === undefined) {
+        cursor = (cursor + offset + 1) % PRIMARY_POOL_SLOTS
+        return id
+      }
+    }
+    for (let slot = PRIMARY_POOL_SLOTS + 1; slot <= MAX_POOL_SLOT; slot += 1) {
+      const id = formatDistillPreviewSessionId(slot)
+      if (!active.has(id) && deps.sessions.get?.(id) === undefined) {
+        return id
+      }
+    }
+    throw new Error('No free distill preview session slot available')
+  }
+
+  const mount = (input: {
+    readonly sourceSessionId: string
+    readonly cwd: string
+    readonly agentPreset?: string
+    readonly tuples: readonly unknown[]
+  }): string => {
+    while (active.size >= MAX_ACTIVE_PREVIEWS) {
+      const oldest = active.keys().next().value
+      if (oldest === undefined) break
+      release(oldest)
+    }
+    const id = allocateSlotId()
+    const createdAt = Date.now()
+    const header: EphemeralPreviewHeader = Object.freeze({
+      version: 4,
+      id,
+      createdAt,
+      cwd: input.cwd,
+      origin: 'side',
+      parentSession: input.sourceSessionId,
+      isSeeded: false,
+      ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
+    })
+    const memoryData = createMemorySessionData(header, deps.sessionData)
+    const session = deps.sessions.prepare(memoryData, { mode: 'create' })
+    const detach = deps.sessions.enter(session)
+    let entered = true
+    try {
+      deps.sessions.announce(session)
+      session.append(input.tuples)
+      active.set(id, {
+        sessionId: id,
+        sourceSessionId: input.sourceSessionId,
+        detach,
+        createdAt,
+      })
+      entered = false
+      return id
+    } finally {
+      if (entered) detach()
+    }
+  }
+
+  const isPreviewSession = (sessionId: string): boolean =>
+    active.has(sessionId) || isDistillPreviewSessionId(sessionId)
+
+  return { mount, release, releaseAll, isPreviewSession }
 }
 
 function errorCodeOf(error: unknown): string | undefined {
@@ -108,8 +281,11 @@ function presetOfObservation(observation: SessionObservation): string | undefine
   return undefined
 }
 
-/** Build Host route handlers for read-only preview and distilled session creation. */
+/** Build Host route handlers for read-only preview, ephemeral preview pool, and distilled session creation. */
 export function createDistillHostHandlers(deps: DistillHostDeps) {
+  const pool = createPreviewSessionPool(deps)
+  deps.signal.addEventListener('abort', pool.releaseAll, { once: true })
+
   async function observe(sessionId: SessionId, signal: AbortSignal): Promise<SessionObservation> {
     return deps.sessionQuery.observeSession(sessionId, { signal, projectionMode: 'all' })
   }
@@ -139,10 +315,104 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
           ...(parsed.value.anchorMessageId === undefined ? {} : { anchorMessageId: parsed.value.anchorMessageId }),
           ...(parsed.value.locale === undefined ? {} : { locale: parsed.value.locale }),
         })
+        if (preview.totalTurns > 0 && cwd !== '') {
+          const previewLevel = parsed.value.level ?? 'summary'
+          const previewThroughTurn = Math.min(
+            Math.max(1, parsed.value.throughTurn ?? preview.defaultThroughTurn),
+            preview.totalTurns,
+          )
+          const built = buildDistilledSessionEvents(events, {
+            level: previewLevel,
+            throughTurn: previewThroughTurn,
+            title: preview.sourceTitle,
+            ...(parsed.value.locale === undefined ? {} : { locale: parsed.value.locale }),
+          })
+          const previewSessionId = pool.mount({
+            sourceSessionId: parsed.value.sessionId,
+            cwd,
+            ...(agentPreset === undefined ? {} : { agentPreset }),
+            tuples: built.tuples,
+          })
+          return Response.json(
+            { ...preview, previewSessionId, previewLevel, previewThroughTurn },
+            { status: 200, headers: NO_STORE },
+          )
+        }
         return Response.json(preview, { status: 200, headers: NO_STORE })
       } finally {
         observation[Symbol.dispose]()
       }
+    } catch (error: unknown) {
+      if (signal.aborted) return new Response(null, { status: 503, headers: NO_STORE })
+      if (errorCodeOf(error) === 'SESSION_QUERY_SESSION_NOT_FOUND') {
+        return Response.json({ error: 'session-not-found' }, { status: 404, headers: NO_STORE })
+      }
+      return Response.json(
+        { error: 'preview-unavailable', detail: error instanceof Error ? error.message : String(error) },
+        { status: 500, headers: NO_STORE },
+      )
+    }
+  }
+
+  async function handlePreviewSession(request: Request): Promise<Response> {
+    let body: unknown
+    try {
+      body = await request.json()
+    } catch {
+      return Response.json({ error: 'invalid-json' }, { status: 400, headers: NO_STORE })
+    }
+    const parsed = parsePreviewSessionRequest(body)
+    if (!parsed.ok) {
+      return Response.json({ error: parsed.error }, { status: 400, headers: NO_STORE })
+    }
+    const input = parsed.value
+    if (input.action === 'release') {
+      pool.release(input.previewSessionId)
+      const response: DistillPreviewSessionResponse = { ok: true }
+      return Response.json(response, { status: 200, headers: NO_STORE })
+    }
+    const signal = AbortSignal.any([request.signal, deps.signal])
+    try {
+      const observation = await observe(input.sessionId as SessionId, signal)
+      let cwd: string
+      let agentPreset: string | undefined
+      let previewTitle: string
+      let built: ReturnType<typeof buildDistilledSessionEvents>
+      try {
+        if (observation.header.origin === 'subagent') {
+          return Response.json({ error: 'subagent-unsupported' }, { status: 403, headers: NO_STORE })
+        }
+        cwd = observation.header.cwd ?? ''
+        if (cwd === '') {
+          return Response.json({ error: 'missing-cwd' }, { status: 409, headers: NO_STORE })
+        }
+        agentPreset = presetOfObservation(observation)
+        const events = observation.events as unknown as readonly RawSessionEvent[]
+        previewTitle = input.title ?? input.sessionId
+        try {
+          built = buildDistilledSessionEvents(events, {
+            level: input.level,
+            throughTurn: input.throughTurn,
+            title: previewTitle,
+            ...(input.locale === undefined ? {} : { locale: input.locale }),
+          })
+        } catch {
+          return Response.json({ error: 'no-completed-turns' }, { status: 409, headers: NO_STORE })
+        }
+      } finally {
+        observation[Symbol.dispose]()
+      }
+      const previewSessionId = pool.mount({
+        sourceSessionId: input.sessionId,
+        cwd,
+        ...(agentPreset === undefined ? {} : { agentPreset }),
+        tuples: built.tuples,
+      })
+      if (input.previousPreviewSessionId !== undefined && input.previousPreviewSessionId !== previewSessionId) {
+        pool.release(input.previousPreviewSessionId)
+      }
+      const response: DistillPreviewSessionResponse = { ok: true, previewSessionId }
+      return Response.json(response, { status: 200, headers: NO_STORE })
     } catch (error: unknown) {
       if (signal.aborted) return new Response(null, { status: 503, headers: NO_STORE })
       if (errorCodeOf(error) === 'SESSION_QUERY_SESSION_NOT_FOUND') {
@@ -231,6 +501,7 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
       if (typeof deps.sessionController?.resolveAgent === 'function') {
         await deps.sessionController.resolveAgent(newSessionId)
       }
+      pool.release(input.previewSessionId)
 
       const response: DistillCreateResponse = {
         ok: true,
@@ -258,5 +529,11 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
     }
   }
 
-  return { handlePreview, handleCreate }
+  return {
+    handlePreview,
+    handlePreviewSession,
+    handleCreate,
+    isPreviewSession: pool.isPreviewSession,
+    disposePreviews: pool.releaseAll,
+  }
 }

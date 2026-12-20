@@ -7,13 +7,14 @@ V4-valid new session in the same workspace — deterministically, with zero LLM 
 
 ## Features
 
+- **Full-window native preview**: clicking **Distill** (or running `/distill`)
+  smoothly expands a read-only native `ChatView` preview across the entire session window (keeping the sidebar visible),
+  backed by an ephemeral in-memory `Session` that never touches disk or appears in the sidebar.
 - **Three structural tiers**: **Outline** (prompts, final replies, latest plan),
   **Summary** (default; adds failing tools and a concise digest of routine tools),
   and **Detailed** (trimmed reasoning and all settled tools with bounded outputs).
-- **Two entry points**: click **Distill** under any completed assistant reply to pre-select that turn,
-  or run `/distill` in the composer to open the preview from the latest completed turn.
-- **Interactive preview**: compare live token estimates across tiers, adjust the turn cutpoint,
-  edit the new chat title, and inspect every kept turn before creating the session.
+- **Live controls without flicker**: switch tiers, adjust the turn cutpoint, edit the new chat title inline
+  in the header, and compare live token estimates inside a native bottom control card outside the previewed transcript.
 - **Source preserved**: the original session is never mutated, and the distilled session inherits `cwd`,
   `agentPreset`, and the latest model selection in the same workspace.
 

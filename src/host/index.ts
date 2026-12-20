@@ -14,6 +14,7 @@ import {
   createDistillHostHandlers,
   DISTILL_CREATE_PATH,
   DISTILL_PREVIEW_PATH,
+  DISTILL_PREVIEW_SESSION_PATH,
   type DistillHostDeps,
 } from '../lib/distill-host.js'
 
@@ -23,10 +24,16 @@ function readOptional<T>(ctx: Context, name: string): T | undefined {
   return (ctx as { get?: (key: string) => unknown }).get?.(name) as T | undefined
 }
 
-/** Mount preview and create endpoints on the Host connection router. */
+/** Mount preview, ephemeral preview pool, and create endpoints on the Host connection router. */
 export function apply(ctx: Context): void {
   const lifetime = new AbortController()
-  const { handlePreview, handleCreate } = createDistillHostHandlers({
+  const {
+    handlePreview,
+    handlePreviewSession,
+    handleCreate,
+    isPreviewSession,
+    disposePreviews,
+  } = createDistillHostHandlers({
     sessionQuery: ctx.sessionQuery,
     sessionData: readOptional(ctx, 'sessionData') as DistillHostDeps['sessionData'],
     sessions: readOptional(ctx, 'sessions') as DistillHostDeps['sessions'],
@@ -42,15 +49,34 @@ export function apply(ctx: Context): void {
       requestBody: 'buffered',
       fetch: handlePreview,
     })
+    const offPreviewSession = ctx.connection.fetch.register({
+      path: DISTILL_PREVIEW_SESSION_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: handlePreviewSession,
+    })
     const offCreate = ctx.connection.fetch.register({
       path: DISTILL_CREATE_PATH,
       methods: ['POST'],
       requestBody: 'buffered',
       fetch: handleCreate,
     })
+    const on = (ctx as { on?: (event: string, listener: (...args: unknown[]) => unknown) => () => void }).on
+    const offPreStep = typeof on === 'function'
+      ? on.call(ctx, 'agent/pre-step', (payload: unknown, next: unknown) => {
+        const sessionId = (payload as { agent?: { session?: { id?: string } } })?.agent?.session?.id
+        if (typeof sessionId === 'string' && isPreviewSession(sessionId)) {
+          return Promise.resolve({ kind: 'reject' })
+        }
+        return typeof next === 'function' ? (next as () => unknown)() : undefined
+      })
+      : undefined
     return () => {
+      offPreStep?.()
       lifetime.abort()
+      disposePreviews()
       offCreate()
+      offPreviewSession()
       offPreview()
     }
   }, 'dsh-session-distill: host routes')

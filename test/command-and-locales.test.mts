@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import vm from 'node:vm'
 import { createCommandTest } from '../fixtures/command-test.mts'
+import { formatDistillPreviewSessionId } from '../lib/distill-protocol.js'
 
 const root = new URL('../', import.meta.url)
 
@@ -19,7 +20,9 @@ async function loadClientModule() {
   return loaded!.factory(id => {
     if (id === 'react') {
       return {
+        useCallback: (fn: unknown) => fn,
         useEffect: () => {},
+        useLayoutEffect: () => {},
         useMemo: (fn: () => unknown) => fn(),
         useRef: (v: unknown) => ({ current: v }),
         useState: (v: unknown) => [typeof v === 'function' ? (v as () => unknown)() : v, () => {}],
@@ -32,11 +35,12 @@ async function loadClientModule() {
       return {
         Button: () => null,
         IconChevronDownOutlineRegular: () => null,
-        Input: () => null,
+        IconChevronLeftOutlineRegular: () => null,
         Menu: () => null,
-        Modal: () => null,
         SegmentedControl: () => null,
         StateDot: () => null,
+        Tag: () => null,
+        Tooltip: () => null,
       }
     }
     throw new Error(`unexpected require: ${id}`)
@@ -56,14 +60,14 @@ test('locale json metadata matches across all 8 languages and declares detail do
   }
 })
 
-test('built client registers /distill command, supports zh/en search and locale switch, and cleans up on dispose', async t => {
+test('built client declares native preview slot, registers /distill with preview exclusion, and cleans up on dispose', async t => {
   const mod = await loadClientModule()
   assert.deepEqual([...mod.inject], ['locale', 'slots'])
 
   const app = createCommandTest({ locale: 'zh' })
   t.after(app.dispose)
 
-  const slotsRegistered: { name: string; id?: string; key?: string }[] = []
+  const slotsRegistered: { name: string; id?: string; key?: string; children?: Record<string, { kind: string; scope: string }> }[] = []
   const disposers: (() => void)[] = []
   const dict = new Map<string, Record<string, Record<string, string>>>()
   const injectedCallbacks: (() => void)[] = []
@@ -85,7 +89,7 @@ test('built client registers /distill command, supports zh/en search and locale 
         disposers.push(stop)
         return stop
       },
-      register(options: { name: string; id?: string; key?: string }) {
+      register(options: { name: string; id?: string; key?: string; children?: Record<string, { kind: string; scope: string }> }) {
         slotsRegistered.push(options)
         return () => {}
       },
@@ -116,6 +120,15 @@ test('built client registers /distill command, supports zh/en search and locale 
   assert.equal(actionSlot.id, 'dsh-session-distill')
   assert.equal(actionSlot.key, undefined)
 
+  // Verify shell.overlay declares the session-scoped native conversation slot and registers it.
+  const overlaySlot = slotsRegistered.find(s => s.name === 'shell.overlay')
+  assert.ok(overlaySlot)
+  assert.deepEqual(JSON.parse(JSON.stringify(overlaySlot.children)), {
+    'dshSessionDistill.conversation': { kind: 'single', scope: 'session' },
+  })
+  const convSlot = slotsRegistered.find(s => s.name === 'dshSessionDistill.conversation')
+  assert.ok(convSlot)
+
   // Verify 8-locale key parity inside registered client labels.
   const registered = dict.get('dsh-session-distill')
   assert.ok(registered)
@@ -136,6 +149,23 @@ test('built client registers /distill command, supports zh/en search and locale 
   const distillRow = enRows.find(row => row.name === 'distill')
   assert.ok(distillRow)
   assert.equal(distillRow.label, 'Distill session')
+
+  // Verify /distill is hidden inside ephemeral preview sessions.
+  const previewApp = createCommandTest({ locale: 'en', sessionId: formatDistillPreviewSessionId(1) })
+  t.after(previewApp.dispose)
+  // Re-register against previewApp to inspect availability directly.
+  const origRegister = app.commandUi.register
+  let capturedDef: { available: (input: { sessionId: string }) => boolean } | undefined
+  app.commandUi.register = (def: typeof capturedDef) => {
+    capturedDef = def
+    return () => {}
+  }
+  mod.apply(ctx)
+  for (const run of injectedCallbacks.splice(0)) run()
+  app.commandUi.register = origRegister
+  assert.ok(capturedDef)
+  assert.equal(capturedDef.available({ sessionId: 'session-normal' }), true)
+  assert.equal(capturedDef.available({ sessionId: formatDistillPreviewSessionId(1) }), false)
 
   // Pressing Enter triggers action without leaving /distill in the draft.
   assert.equal(app.key('enter'), 'pick-highlighted')
