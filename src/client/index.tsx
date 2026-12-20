@@ -74,33 +74,28 @@ const vouched = `${SAFE}, ${SAFE} *`
 const DISTILL_STYLES = `
 .dsh-session-distill-btn {
   --size: calc(28px + var(--dsh-content-font-delta, 0px));
-  position: relative;
-  display: inline-grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: var(--size);
   height: var(--size);
   padding: 6px;
-  border: 0;
-  border-radius: var(--dsw-radius-sm, 6px);
+  border: none;
+  border-radius: var(--dsw-radius-sm);
   cursor: pointer;
   background: transparent;
   color: var(--dsw-alias-label-tertiary);
 }
 .dsh-session-distill-btn svg {
-  width: calc(var(--size) - 12px);
-  height: calc(var(--size) - 12px);
+  flex: none;
+  width: calc(16px + var(--dsh-content-font-delta, 0px));
+  height: calc(16px + var(--dsh-content-font-delta, 0px));
 }
 @media (hover: hover) {
   .dsh-session-distill-btn:hover {
     background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-secondary);
   }
-}
-.dsh-session-distill-btn:active {
-  background: var(--dsw-alias-interactive-bg-active);
-}
-.dsh-session-distill-btn:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
 
 /* Keep the macOS collapsed-sidebar expand control clickable above the stage. */
@@ -120,6 +115,12 @@ const DISTILL_STYLES = `
   pointer-events: auto;
   transform: none;
   transition: transform 280ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+.dsh-distill-stage > * {
+  --dsh-distill-content-width: min(
+    calc(100cqi - 32px),
+    var(--dsh-chat-user-width, clamp(680px, 64cqi, 880px))
+  );
 }
 @starting-style {
   .dsh-distill-stage {
@@ -162,14 +163,11 @@ const DISTILL_STYLES = `
   height: 30px;
   margin: 0;
   padding: 0 8px;
-  border: 1px solid transparent;
-  border-radius: var(--dsw-radius-sm, 6px);
+  border: 0.5px solid transparent;
+  border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-label-primary);
-  font-family: inherit;
-  font-size: 15px;
-  font-weight: 500;
-  line-height: 28px;
+  font: var(--dsw-font-s-strong-14);
   text-overflow: ellipsis;
   -webkit-app-region: no-drag;
   transition: background 120ms ease, border-color 120ms ease;
@@ -180,7 +178,7 @@ const DISTILL_STYLES = `
     border-color: var(--dsw-alias-border-l2);
   }
 }
-.dsh-distill-title-input:focus-visible {
+.dsh-distill-title-input:focus {
   outline: none;
   background: var(--dsw-specific-input-major, var(--dsw-alias-bg-base));
   border-color: var(--dsw-alias-state-business-primary);
@@ -246,7 +244,7 @@ const DISTILL_STYLES = `
 }
 .dsh-distill-native [data-conversation-content] {
   --dsh-conversation-column-width: 100cqi;
-  --dsh-chat-content-width: min(calc(100% - 32px), var(--dsh-chat-content-width-resolved, 880px));
+  --dsh-chat-content-width: var(--dsh-distill-content-width);
 }
 .dsh-distill-native [data-conversation-scroll] {
   overscroll-behavior: contain;
@@ -276,7 +274,7 @@ const DISTILL_STYLES = `
   opacity: 0.55;
 }
 
-/* Native bottom Distill Control Card matching InputBar width, surface, and elevation. */
+/* Native bottom Distill Control Card matching InputBar width axis, surface, and single elevation stroke. */
 .dsh-distill-dock-seat {
   display: flex;
   flex: none;
@@ -288,7 +286,6 @@ const DISTILL_STYLES = `
     color-mix(in srgb, var(--dsw-alias-bg-base) 0%, transparent) 0px,
     var(--dsw-alias-bg-base) 16px
   );
-  container-type: inline-size;
 }
 .dsh-distill-dock-card {
   box-sizing: border-box;
@@ -296,10 +293,11 @@ const DISTILL_STYLES = `
   flex-direction: column;
   gap: 8px;
   width: 100%;
-  max-width: min(100%, calc(clamp(680px, 64cqi, 880px) + 32px));
+  max-width: min(100%, calc(var(--dsh-distill-content-width) + 32px));
   padding: 10px 14px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-panel, 16px);
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
   background: var(--dsw-specific-input-major, var(--dsw-alias-bg-base));
   box-shadow: var(--dsw-elevation-soft);
 }
@@ -344,18 +342,6 @@ const DISTILL_STYLES = `
   font-weight: 600;
   color: var(--dsw-alias-label-primary);
 }
-.dsh-distill-stat-pill {
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--dsw-alias-label-secondary);
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-.dsh-distill-stat-pill[data-saved='true'] {
-  color: var(--dsw-alias-state-business-primary);
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
-}
 .dsh-distill-stat-muted {
   color: var(--dsw-alias-label-tertiary);
 }
@@ -366,14 +352,6 @@ const DISTILL_STYLES = `
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-label-tertiary);
-}
-.dsh-distill-error {
-  padding: 6px 10px;
-  border-radius: var(--dsw-radius-sm, 6px);
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-state-error-primary);
-  background: var(--dsw-alias-interactive-bg-hover-danger, rgba(220, 38, 38, 0.08));
 }
 
 @container (max-width: 600px) {
@@ -498,6 +476,13 @@ export function apply(ctx: Context): void {
     }
   }, 'dsh-session-distill: styles')
 
+  /**
+   * Distilling only reads the source conversation and creates a new active chat,
+   * so read-only archive viewers leave this button usable (ARCHIVE_SAFE contract
+   * from `@miorin/dsh-session-list/archive`).
+   */
+  const archiveSafe = { 'data-archive-safe': '' }
+
   type ActionProps = PropsRuntime<typeof ASSISTANT_ACTIONS_SLOT> & PropsLocale<typeof DISTILL_NS>
   function DistillActionButton(props: ActionProps) {
     const workspace = props.useWorkspaces?.(s => s.items.find(item => item.sessionIds.includes(props.sessionId))?.workspaceId)
@@ -507,6 +492,7 @@ export function apply(ctx: Context): void {
         <button
           type="button"
           className="dsh-session-distill-btn"
+          {...archiveSafe}
           data-session-distill-trigger=""
           aria-label={props.t('actionLabel')}
           onClick={event => {

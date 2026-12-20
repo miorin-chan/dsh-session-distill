@@ -37,6 +37,13 @@ export const readingControls = [
 
 export const control = 'button, [role="button"], a, [role="link"], [aria-haspopup], input, textarea, select, [contenteditable="true"], summary'
 
+/** Open native popups/dialogs inside or above the stage that own Escape before the stage does. */
+export const OPEN_LAYER = '[aria-haspopup][aria-expanded="true"], [popover], dialog, [role="dialog"]:not([data-distill-stage]), [aria-modal="true"], [data-menu-popup]'
+
+export function inLayer(target: EventTarget | null): boolean {
+  return elementOf(target)?.closest(OPEN_LAYER) != null
+}
+
 /** Controls inside `.dsh-distill-native` that are visually and interactively disarmed. */
 export const disallowedControls = [
   `.dsh-distill-native :is(${control}):not(${readingControls}):not(${VOUCHED})`,

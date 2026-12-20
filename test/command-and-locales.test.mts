@@ -36,11 +36,16 @@ async function loadClientModule() {
         Button: () => null,
         IconChevronDownOutlineRegular: () => null,
         IconChevronLeftOutlineRegular: () => null,
+        IconWarningOutlineRegular: () => null,
         Menu: () => null,
         SegmentedControl: () => null,
         StateDot: () => null,
         Tag: () => null,
+        Toast: () => null,
         Tooltip: () => null,
+        focusWithoutRing: () => {},
+        isBehindModal: () => false,
+        modalSelector: '[role="dialog"][aria-modal="true"], [data-menu-popup]',
       }
     }
     throw new Error(`unexpected require: ${id}`)

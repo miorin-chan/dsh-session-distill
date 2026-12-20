@@ -29,19 +29,29 @@ interface HarnessOptions {
   reducedMotion?: boolean
   panelRect?: { left: number; top: number; width: number; height: number }
   overlayRect?: { left: number; top: number; width: number; height: number }
+  userWidth?: string
+  hasForegroundModal?: boolean
+  behindModal?: boolean
+  fetch?: (url: string, init?: RequestInit) => Promise<Partial<Response>>
 }
+
+const MODAL_SELECTOR = '[role="dialog"][aria-modal="true"], [data-menu-popup]'
 
 async function mountClientHarness(options: HarnessOptions = {}) {
   const code = await readFile(new URL('client.js', root), 'utf8')
   const styles: { dataset: Record<string, string>; textContent: string; removed: boolean; remove: () => void }[] = []
   const windowListeners = new Map<string, Set<(event: Record<string, unknown>) => void>>()
   let overlayQueries = 0
+  let foregroundModal = Boolean(options.hasForegroundModal)
+  let behindModal = Boolean(options.behindModal)
 
   const overlayRect = options.overlayRect ?? { left: 0, top: 0, width: 1280, height: 900 }
   const panelRect = options.panelRect ?? { left: 240, top: 0, width: 1040, height: 900 }
 
   const mockDocument = {
     documentElement: { lang: 'en' },
+    activeElement: null as unknown,
+    body: {},
     head: {
       appendChild(node: (typeof styles)[number]) {
         styles.push(node)
@@ -64,6 +74,18 @@ async function mountClientHarness(options: HarnessOptions = {}) {
       }
       if (selector === '[data-slot="main"]') {
         return { parentElement: { getBoundingClientRect: () => panelRect }, getBoundingClientRect: () => panelRect }
+      }
+      if (selector === '[data-conversation-variant="main"] [data-conversation-content]' && options.userWidth !== undefined) {
+        return {
+          style: {
+            getPropertyValue(name: string) {
+              return name === '--dsh-chat-user-width' ? options.userWidth! : ''
+            },
+          },
+        }
+      }
+      if (selector === MODAL_SELECTOR) {
+        return foregroundModal ? {} : null
       }
       return null
     },
@@ -100,7 +122,7 @@ async function mountClientHarness(options: HarnessOptions = {}) {
     DOMException,
     setTimeout,
     clearTimeout,
-    fetch: () => new Promise<Response>(() => {}),
+    fetch: options.fetch ?? (() => new Promise<Response>(() => {})),
   })
 
   assert.equal(loaded?.id, '@miorin/dsh-session-distill')
@@ -108,10 +130,12 @@ async function mountClientHarness(options: HarnessOptions = {}) {
   const Button = (props: Record<string, unknown>) => React.createElement('button', props, props.children as React.ReactNode)
   const Tooltip = (props: Record<string, unknown>) => React.createElement(React.Fragment, null, props.children as React.ReactNode)
   const Tag = (props: Record<string, unknown>) => React.createElement('span', props, props.children as React.ReactNode)
-  const StateDot = () => React.createElement('span', { 'data-state-dot': '' })
+  const Toast = (props: Record<string, unknown>) => React.createElement('div', { 'data-toast': '', ...props })
+  const StateDot = (props: Record<string, unknown>) => React.createElement('span', { 'data-state-dot': '', ...props })
   const SegmentedControl = () => React.createElement('div', { 'data-segmented': '' })
   const Menu = (props: Record<string, unknown>) => React.createElement('div', null, props.anchor as React.ReactNode)
   const Icon = () => React.createElement('svg')
+  const IconWarningOutlineRegular = () => React.createElement('svg', { 'data-warning-icon': '' })
 
   const mod = loaded!.factory(id => {
     if (id === 'react') return React
@@ -121,11 +145,16 @@ async function mountClientHarness(options: HarnessOptions = {}) {
         Button,
         IconChevronDownOutlineRegular: Icon,
         IconChevronLeftOutlineRegular: Icon,
+        IconWarningOutlineRegular,
         Menu,
         SegmentedControl,
         StateDot,
         Tag,
+        Toast,
         Tooltip,
+        focusWithoutRing: () => {},
+        isBehindModal: () => behindModal,
+        modalSelector: MODAL_SELECTOR,
       }
     }
     throw new Error(`unexpected require: ${id}`)
@@ -159,12 +188,20 @@ async function mountClientHarness(options: HarnessOptions = {}) {
   return {
     styles,
     Tooltip,
+    Tag,
+    Toast,
+    Menu,
+    StateDot,
     get overlayQueries() { return overlayQueries },
+    setForegroundModal(next: boolean) { foregroundModal = next },
+    setBehindModal(next: boolean) { behindModal = next },
     ActionButton: components.get('conversation.chat.assistant-actions')!,
     OverlayHost: components.get('shell.overlay')!,
-    dispatchWindowKey(key: string) {
+    NativeConversation: components.get('dshSessionDistill.conversation')!,
+    dispatchWindowKey(key: string, target: unknown = null) {
       const event = {
         key,
+        target,
         defaultPrevented: false,
         isComposing: false,
         keyCode: key === 'Escape' ? 27 : 0,
@@ -397,6 +434,7 @@ test('assistant action button uses native bottom Tooltip without raw title attri
 
   const trigger = renderer.root.find(node => node.props?.['data-session-distill-trigger'] === '')
   assert.equal(trigger.props['aria-label'], 't:actionLabel')
+  assert.equal(trigger.props['data-archive-safe'], '')
   assert.equal(trigger.props.title, undefined)
 
   // Unavailable preview sessions render neither the Tooltip nor the button.
@@ -415,4 +453,189 @@ test('assistant action button uses native bottom Tooltip without raw title attri
   })
   assert.equal(previewRenderer.root.findAll(node => node.type === harness.Tooltip).length, 0)
   assert.equal(previewRenderer.root.findAll(node => node.props?.['data-session-distill-trigger'] === '').length, 0)
+})
+
+test('injected stylesheet aligns dock card elevation stroke, width axis, title input, and drops custom pill/error chrome', async t => {
+  const harness = await mountClientHarness()
+  t.after(() => harness.dispose())
+
+  const css = harness.styles[0]!.textContent
+  assert.match(css, /\.dsh-distill-dock-card\s*\{[^}]*border:\s*0;\s*--dsw-elevation-stroke-color:\s*var\(--dsw-alias-border-l2\);\s*border-radius:\s*var\(--dsw-radius-lg\);/s)
+  assert.match(css, /\.dsh-distill-stage > \*\s*\{[^}]*--dsh-distill-content-width:[^}]*--dsh-chat-user-width/s)
+  assert.match(css, /\.dsh-distill-title-input\s*\{[^}]*border:\s*0\.5px solid transparent;[^}]*font:\s*var\(--dsw-font-s-strong-14\);/s)
+  assert.match(css, /\.dsh-distill-title-input:focus\s*\{/)
+  assert.equal(css.includes('.dsh-distill-title-input:focus-visible'), false)
+  assert.equal(css.includes('.dsh-distill-stat-pill'), false)
+  assert.equal(css.includes('.dsh-distill-error'), false)
+  assert.equal(css.includes('rgba(220, 38, 38'), false)
+  assert.equal(css.includes('.dsh-session-distill-btn:focus-visible'), false)
+})
+
+test('ready stage uses native Tag, top autoFocus Menu, Toast errors, unified StateDot, title blur, user width, and layer-safe Escape', async t => {
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  let createCalls = 0
+  const harness = await mountClientHarness({
+    userWidth: '760px',
+    fetch: async url => {
+      if (url.startsWith('/api/dsh-session-distill/preview?')) {
+        return {
+          ok: true,
+          json: async () => ({
+            sourceTitle: 'Long chat',
+            totalTurns: 2,
+            defaultThroughTurn: 2,
+            previewLevel: 'summary',
+            previewThroughTurn: 2,
+            turns: [
+              {
+                turn: 1,
+                promptExcerpt: 'First question',
+                sourceTokens: 1000,
+                tiers: {
+                  outline: { tokens: 200, keptTools: 0, foldedTools: 0, droppedTools: 2, keptProblems: 0 },
+                  summary: { tokens: 400, keptTools: 1, foldedTools: 1, droppedTools: 0, keptProblems: 0 },
+                  detailed: { tokens: 800, keptTools: 2, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                },
+              },
+              {
+                turn: 2,
+                promptExcerpt: 'Second question',
+                sourceTokens: 1000,
+                tiers: {
+                  outline: { tokens: 200, keptTools: 0, foldedTools: 0, droppedTools: 2, keptProblems: 0 },
+                  summary: { tokens: 400, keptTools: 1, foldedTools: 1, droppedTools: 0, keptProblems: 0 },
+                  detailed: { tokens: 800, keptTools: 2, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                },
+              },
+            ],
+          }),
+        }
+      }
+      if (url === '/api/dsh-session-distill/create') {
+        createCalls++
+        return { ok: false, json: async () => ({ error: 'boom' }) }
+      }
+      return { ok: false, json: async () => ({}) }
+    },
+  })
+
+  const translate = (key: string) => key
+  let renderer!: ReturnType<typeof TestRenderer.create>
+  await TestRenderer.act(async () => {
+    renderer = TestRenderer.create(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(harness.ActionButton, { sessionId: 'session-source', messageId: 'msg-1', t: translate }),
+        React.createElement(harness.OverlayHost, {
+          t: translate,
+          SessionProvider: ({ children }: { children: React.ReactNode }) => React.createElement(React.Fragment, null, children),
+          renderSlot: () => null,
+        }),
+      ),
+    )
+  })
+  t.after(async () => {
+    await TestRenderer.act(async () => { renderer.unmount() })
+    harness.dispose()
+  })
+
+  // Open stage and let initial preview settle.
+  const trigger = renderer.root.find(node => node.props?.['data-session-distill-trigger'] === '')
+  await TestRenderer.act(async () => {
+    const onClick = trigger.props.onClick as (event: { currentTarget: { getBoundingClientRect: () => DOMRectInit } }) => void
+    onClick({ currentTarget: { getBoundingClientRect: () => ({ left: 486, top: 346, width: 28, height: 28 }) } })
+  })
+
+  const stage = renderer.root.find(node => node.props?.['data-distill-stage'] === '')
+  assert.equal((stage.props.style as Record<string, unknown>)['--dsh-chat-user-width'], '760px')
+  assert.equal(stage.props.tabIndex, -1)
+
+  // Loading state in NativeDistillConversation also uses default native StateDot.
+  let convRenderer!: ReturnType<typeof TestRenderer.create>
+  await TestRenderer.act(async () => {
+    convRenderer = TestRenderer.create(
+      React.createElement(harness.NativeConversation, {
+        sessionId: 'preview-1',
+        target: 'preview-1',
+        failure: null,
+        useSession: () => 'opening',
+        renderFactorySlot: () => null,
+        t: translate,
+      }),
+    )
+  })
+  t.after(async () => {
+    await TestRenderer.act(async () => { convRenderer.unmount() })
+  })
+  const convDot = convRenderer.root.find(node => node.type === harness.StateDot)
+  assert.equal(convDot.props.state, 'ongoing')
+  assert.equal(convDot.props.size, undefined)
+
+  // Cutpoint Menu uses native upward placement, autoFocus, portal, and row cap.
+  const menu = renderer.root.find(node => node.type === harness.Menu)
+  assert.equal(menu.props.side, 'top')
+  assert.equal(menu.props.autoFocus, true)
+  assert.equal(menu.props.portal, true)
+  assert.equal(menu.props.maxVisibleRows, 8)
+
+  // Saved percentage renders as native Tag with info tone (not a custom pill span).
+  const tags = renderer.root.findAll(node => node.type === harness.Tag)
+  assert.ok(tags.some(node => node.props.tone === 'info'))
+
+  // Pressing Enter in the title input blurs it instead of creating a session.
+  const titleInput = renderer.root.find(node => node.props?.id === 'dsh-distill-title-input')
+  let blurred = false
+  let prevented = false
+  await TestRenderer.act(async () => {
+    const onKeyDown = titleInput.props.onKeyDown as (event: Record<string, unknown>) => void
+    onKeyDown({
+      key: 'Enter',
+      nativeEvent: { isComposing: false },
+      keyCode: 13,
+      preventDefault() { prevented = true },
+      currentTarget: { blur() { blurred = true } },
+    })
+  })
+  assert.equal(prevented, true)
+  assert.equal(blurred, true)
+  assert.equal(createCalls, 0)
+
+  // Failed create displays a native Toast with warning icon and clears via onDone.
+  const confirmBtn = renderer.root.find(node => node.props?.['data-distill-confirm'] === '')
+  await TestRenderer.act(async () => {
+    const onClick = confirmBtn.props.onClick as () => void
+    onClick()
+  })
+  assert.equal(createCalls, 1)
+  const toast = renderer.root.find(node => node.type === harness.Toast)
+  assert.equal(toast.props.text, 'createFailed')
+  assert.equal(toast.props.holdMs, 6000)
+  await TestRenderer.act(async () => {
+    ;(toast.props.onDone as () => void)()
+  })
+  assert.equal(renderer.root.findAll(node => node.type === harness.Toast).length, 0)
+
+  // Escape must NOT close the stage while a foreground modal, behind-modal layer, or open popup owns Escape.
+  harness.setForegroundModal(true)
+  await TestRenderer.act(async () => { harness.dispatchWindowKey('Escape') })
+  assert.equal(renderer.root.find(node => node.props?.['data-distill-stage'] === '').props['data-distill-closing'], undefined)
+  harness.setForegroundModal(false)
+
+  harness.setBehindModal(true)
+  await TestRenderer.act(async () => { harness.dispatchWindowKey('Escape') })
+  assert.equal(renderer.root.find(node => node.props?.['data-distill-stage'] === '').props['data-distill-closing'], undefined)
+  harness.setBehindModal(false)
+
+  const popupTarget = {
+    closest(selector: string) {
+      return selector.includes('[aria-haspopup][aria-expanded="true"]') ? {} : null
+    },
+  }
+  await TestRenderer.act(async () => { harness.dispatchWindowKey('Escape', popupTarget) })
+  assert.equal(renderer.root.find(node => node.props?.['data-distill-stage'] === '').props['data-distill-closing'], undefined)
+
+  // Once no sub-layer owns Escape, pressing Escape begins closing the stage.
+  await TestRenderer.act(async () => { harness.dispatchWindowKey('Escape') })
+  assert.equal(renderer.root.find(node => node.props?.['data-distill-stage'] === '').props['data-distill-closing'], '')
 })

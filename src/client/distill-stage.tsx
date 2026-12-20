@@ -18,6 +18,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from 'react'
 import type { ISessions, SessionReference, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -34,14 +35,19 @@ import {
   Button,
   IconChevronDownOutlineRegular,
   IconChevronLeftOutlineRegular,
+  IconWarningOutlineRegular,
   Menu,
   SegmentedControl,
   StateDot,
   Tag,
+  Toast,
   Tooltip,
+  focusWithoutRing,
+  isBehindModal,
+  modalSelector,
   type SegmentedControlOption,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import { DISTILL_SAFE_ATTR, distillPreviewEvents } from './controls.js'
+import { DISTILL_SAFE_ATTR, distillPreviewEvents, inLayer } from './controls.js'
 import {
   DISTILL_CREATE_PATH,
   DISTILL_PREVIEW_PATH,
@@ -119,6 +125,12 @@ interface StageRect {
   readonly height: number
   readonly viewportLeft: number
   readonly viewportTop: number
+  readonly userWidth?: string
+}
+
+interface SubmitErrorToast {
+  readonly seq: number
+  readonly text: string
 }
 
 interface DisplayedPreview {
@@ -141,7 +153,14 @@ export function NativeDistillConversation({
 }: PropsRuntime<typeof DISTILL_CONVERSATION_SLOT> & PropsRenderFactories & PropsLocale<typeof DISTILL_NS>) {
   const state = useSession((snapshot: SessionSnapshot) => snapshot.openState)
   if (sessionId !== target || state === 'error') return failure
-  if (state !== 'open') return <div className="dsh-distill-note" role="status">{t('loading')}</div>
+  if (state !== 'open') {
+    return (
+      <div className="dsh-distill-note" role="status">
+        <StateDot state="ongoing" />
+        <span>{t('loading')}</span>
+      </div>
+    )
+  }
   return (
     <div className="dsh-distill-native" {...distillPreviewEvents}>
       {renderFactorySlot('conversation.content', {
@@ -185,10 +204,18 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
+function readMainUserWidth(): string | undefined {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return undefined
+  const mainContent = document.querySelector<HTMLElement>('[data-conversation-variant="main"] [data-conversation-content]')
+  const raw = mainContent?.style?.getPropertyValue?.('--dsh-chat-user-width').trim() ?? ''
+  return /^\d+(?:\.\d+)?px$/.test(raw) ? raw : undefined
+}
+
 function measureStageRect(): StageRect {
   if (typeof document === 'undefined' || typeof window === 'undefined') {
     return { left: 0, top: 0, width: 960, height: 720, viewportLeft: 0, viewportTop: 0 }
   }
+  const userWidth = readMainUserWidth()
   const overlay = document.querySelector('[data-shell-overlay]')
   const mainSlot = document.querySelector('[data-slot="main"]')
   const mainPanel = mainSlot?.parentElement ?? mainSlot
@@ -204,6 +231,7 @@ function measureStageRect(): StageRect {
       height: Math.round(panelRect.height),
       viewportLeft: panelRect.left,
       viewportTop: panelRect.top,
+      ...(userWidth === undefined ? {} : { userWidth }),
     }
   }
   return {
@@ -213,6 +241,7 @@ function measureStageRect(): StageRect {
     height: Math.max(320, window.innerHeight),
     viewportLeft: 0,
     viewportTop: 0,
+    ...(userWidth === undefined ? {} : { userWidth }),
   }
 }
 
@@ -270,24 +299,31 @@ export function DistillStage({
   const [turnMenuOpen, setTurnMenuOpen] = useState(false)
   const [creating, setCreating] = useState(false)
   const [switchingPreview, setSwitchingPreview] = useState(false)
-  const [submitError, setSubmitError] = useState<string | undefined>()
+  const [submitError, setSubmitError] = useState<SubmitErrorToast | undefined>()
   const [retryToken, setRetryToken] = useState(0)
   const [displayed, setDisplayed] = useState<DisplayedPreview | undefined>()
   const [stageRect, setStageRect] = useState<StageRect>(() => measureStageRect())
   const [closing, setClosing] = useState(false)
 
+  const stageRef = useRef<HTMLElement>(null)
+  const dockCardRef = useRef<HTMLDivElement>(null)
   const aliveRef = useRef(true)
   const creatingRef = useRef(false)
   const closingRef = useRef(false)
   const displayedRef = useRef<DisplayedPreview | undefined>(undefined)
   const updateAbortRef = useRef<AbortController | undefined>(undefined)
   const updateSeqRef = useRef(0)
+  const submitErrorSeqRef = useRef(0)
   const mountedConditionRef = useRef<{ level: DistillLevel; throughTurn: number } | undefined>(undefined)
   const initialPanelRef = useRef<string | null>(getLayout()?.panelInfo?.getSnapshot().activePanelId ?? null)
   const initialMainSessionRef = useRef<string | undefined>(mainRetainedSessionId(getSessions()))
   const titleRef = useRef(title)
   titleRef.current = title
   creatingRef.current = creating
+
+  const showSubmitError = useCallback((text: string): void => {
+    setSubmitError({ seq: ++submitErrorSeqRef.current, text })
+  }, [])
 
   const safeAttrs = useMemo(() => ({ [DISTILL_SAFE_ATTR]: '' }), [])
 
@@ -418,6 +454,7 @@ export function DistillStage({
           && prev.height === next.height
           && prev.viewportLeft === next.viewportLeft
           && prev.viewportTop === next.viewportTop
+          && prev.userWidth === next.userWidth
           ? prev
           : next
       ))
@@ -443,11 +480,45 @@ export function DistillStage({
     return () => { clearTimeout(timer) }
   }, [closing, onClose])
 
-  // Close on Escape (unless creating, composing, or dismissing an open Menu first).
+  // Move focus into the stage on entry without a pointer ring, and restore the opener on exit.
+  useLayoutEffect(() => {
+    const stage = stageRef.current
+    if (stage === null || typeof document === 'undefined') return
+    const previous = typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null
+    if (!stage.contains(document.activeElement)) {
+      focusWithoutRing(stage, { preventScroll: true })
+    }
+    return () => {
+      const active = document.activeElement
+      const insideStageOrBody = active === null || active === document.body || stage.contains(active)
+      if (
+        insideStageOrBody
+        && previous !== null
+        && previous.isConnected
+        && !previous.closest('[inert], [hidden]')
+        && !isBehindModal(previous)
+      ) {
+        focusWithoutRing(previous, { preventScroll: true })
+      }
+    }
+  }, [])
+
+  // Close on Escape (unless creating, composing, or a foreground modal/menu/popover owns Escape).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
       if (turnMenuOpen || creatingRef.current) return
+      if (inLayer(event.target)) return
+      if (isBehindModal(stageRef.current)) return
+      if (
+        typeof document !== 'undefined'
+        && typeof document.querySelector === 'function'
+        && document.querySelector(modalSelector) !== null
+      ) {
+        return
+      }
       event.preventDefault()
       requestClose()
     }
@@ -602,7 +673,7 @@ export function DistillStage({
         return
       }
       if (!response.ok || payload?.ok !== true || typeof payload.previewSessionId !== 'string') {
-        setSubmitError(t(errorKeyOf(payload?.error, 'loadFailed')))
+        showSubmitError(t(errorKeyOf(payload?.error, 'loadFailed')))
         setSwitchingPreview(false)
         return
       }
@@ -613,15 +684,15 @@ export function DistillStage({
         setSwitchingPreview(false)
       } catch {
         if (!isCurrent()) return
-        setSubmitError(t('loadFailed'))
+        showSubmitError(t('loadFailed'))
         setSwitchingPreview(false)
       }
     }).catch(() => {
       if (!isCurrent()) return
-      setSubmitError(t('loadFailed'))
+      showSubmitError(t('loadFailed'))
       setSwitchingPreview(false)
     })
-  }, [activatePreviewSession, level, locale, phase, preview, request.sessionId, swapDisplayed, throughTurn, t])
+  }, [activatePreviewSession, level, locale, phase, preview, request.sessionId, showSubmitError, swapDisplayed, throughTurn, t])
 
   const tierOptions = useMemo<readonly SegmentedControlOption<DistillLevel>[]>(() => (
     (['outline', 'summary', 'detailed'] as const).map(value => ({ value, label: t(TIER_TEXT_KEYS[value].label) }))
@@ -691,7 +762,7 @@ export function DistillStage({
       const payload = await response.json().catch(() => undefined) as Partial<DistillCreateResponse> & { error?: string } | undefined
       if (!aliveRef.current) return
       if (!response.ok || payload?.ok !== true || typeof payload.sessionId !== 'string') {
-        setSubmitError(t(errorKeyOf(payload?.error, 'createFailed')))
+        showSubmitError(t(errorKeyOf(payload?.error, 'createFailed')))
         setCreating(false)
         creatingRef.current = false
         return
@@ -703,7 +774,7 @@ export function DistillStage({
       await onCreated(payload as DistillCreateResponse)
     } catch (error) {
       if (!aliveRef.current) return
-      setSubmitError(error instanceof Error ? `${t('createFailed')} (${error.message})` : t('createFailed'))
+      showSubmitError(error instanceof Error ? `${t('createFailed')} (${error.message})` : t('createFailed'))
       setCreating(false)
       creatingRef.current = false
     }
@@ -725,6 +796,8 @@ export function DistillStage({
 
   return (
     <section
+      ref={stageRef}
+      tabIndex={-1}
       className="dsh-distill-stage"
       data-distill-stage=""
       data-distill-closing={closing ? '' : undefined}
@@ -737,7 +810,8 @@ export function DistillStage({
         width: `${stageRect.width}px`,
         height: `${stageRect.height}px`,
         transformOrigin: scaleOrigin,
-      }}
+        ...(stageRect.userWidth === undefined ? {} : { '--dsh-chat-user-width': stageRect.userWidth }),
+      } as CSSProperties}
       onTransitionEnd={event => {
         if (closing && event.target === event.currentTarget && event.propertyName === 'transform') {
           onClose()
@@ -772,16 +846,16 @@ export function DistillStage({
           }}
           onKeyDown={event => {
             if (event.nativeEvent?.isComposing || event.keyCode === 229) return
-            if (event.key === 'Enter' && canCreate) {
+            if (event.key === 'Enter') {
               event.preventDefault()
-              void handleConfirm()
+              event.currentTarget.blur()
             }
           }}
         />
         <div className="dsh-distill-header-trail">
           {switchingPreview ? (
             <span className="dsh-distill-updating" role="status" aria-label={t('updatingPreview')}>
-              <StateDot state="ongoing" size={10} />
+              <StateDot state="ongoing" size={12} />
             </span>
           ) : null}
           <Tag>{t('previewBadge')}</Tag>
@@ -791,7 +865,7 @@ export function DistillStage({
       <div className="dsh-distill-transcript" data-distill-preview="">
         {phase === 'loading' ? (
           <div className="dsh-distill-note" role="status">
-            <StateDot state="ongoing" size={12} />
+            <StateDot state="ongoing" />
             <span>{t('loading')}</span>
           </div>
         ) : phase === 'error' ? (
@@ -803,7 +877,7 @@ export function DistillStage({
           </div>
         ) : displayed === undefined ? (
           <div className="dsh-distill-note" role="status">
-            <StateDot state="ongoing" size={12} />
+            <StateDot state="ongoing" />
             <span>{t('loading')}</span>
           </div>
         ) : (
@@ -814,9 +888,18 @@ export function DistillStage({
       </div>
 
       <div className="dsh-distill-dock-seat">
-        <div className="dsh-distill-dock-card" data-distill-dock="" {...safeAttrs}>
+        <div ref={dockCardRef} className="dsh-distill-dock-card" data-distill-dock="" {...safeAttrs}>
           {submitError !== undefined ? (
-            <div className="dsh-distill-error" role="alert">{submitError}</div>
+            <Toast
+              key={submitError.seq}
+              text={submitError.text}
+              icon={<IconWarningOutlineRegular />}
+              anchor={dockCardRef.current}
+              holdMs={6000}
+              onDone={() => {
+                setSubmitError(current => (current?.seq === submitError.seq ? undefined : current))
+              }}
+            />
           ) : null}
           <div className="dsh-distill-dock-controls">
             <div className="dsh-distill-dock-left">
@@ -832,7 +915,10 @@ export function DistillStage({
                 <Menu
                   open={turnMenuOpen}
                   onClose={() => setTurnMenuOpen(false)}
+                  side="top"
                   portal
+                  autoFocus
+                  maxVisibleRows={8}
                   align="start"
                   selectedId={String(throughTurn)}
                   items={preview.turns.map(turn => ({
@@ -885,9 +971,9 @@ export function DistillStage({
                 <span className="dsh-distill-stat-primary">
                   {t('statsTokens', { after: stats.afterTokens, before: stats.sourceTokens })}
                 </span>
-                <span className="dsh-distill-stat-pill" data-saved={stats.savedPct > 0 ? 'true' : undefined}>
+                <Tag tone={stats.savedPct > 0 ? 'info' : 'neutral'}>
                   {t('statsSaved', { percent: stats.savedPct })}
-                </span>
+                </Tag>
                 <span className="dsh-distill-stat-muted">
                   {t('statsTools', { kept: stats.keptTools, folded: stats.foldedTools, dropped: stats.droppedTools })}
                 </span>
