@@ -117,6 +117,8 @@ interface StageRect {
   readonly top: number
   readonly width: number
   readonly height: number
+  readonly viewportLeft: number
+  readonly viewportTop: number
 }
 
 interface DisplayedPreview {
@@ -124,8 +126,6 @@ interface DisplayedPreview {
   readonly reference: SessionReference
   readonly block: ComposerBlockLike | undefined
 }
-
-type MotionPhase = 'entering' | 'expanding' | 'open' | 'closing'
 
 function Chat({ renderSlot }: ConversationViewsProps) {
   return renderSlot('conversation.session', { view: 'chat' })
@@ -190,7 +190,7 @@ function prefersReducedMotion(): boolean {
 
 function measureStageRect(): StageRect {
   if (typeof document === 'undefined' || typeof window === 'undefined') {
-    return { left: 0, top: 0, width: 960, height: 720 }
+    return { left: 0, top: 0, width: 960, height: 720, viewportLeft: 0, viewportTop: 0 }
   }
   const overlay = document.querySelector('[data-shell-overlay]')
   const mainSlot = document.querySelector('[data-slot="main"]')
@@ -205,6 +205,8 @@ function measureStageRect(): StageRect {
       top: Math.round(panelRect.top - originTop),
       width: Math.round(panelRect.width),
       height: Math.round(panelRect.height),
+      viewportLeft: panelRect.left,
+      viewportTop: panelRect.top,
     }
   }
   return {
@@ -212,14 +214,12 @@ function measureStageRect(): StageRect {
     top: 0,
     width: Math.max(320, window.innerWidth),
     height: Math.max(320, window.innerHeight),
+    viewportLeft: 0,
+    viewportTop: 0,
   }
 }
 
-export function computeScaleOrigin(
-  stage: StageRect,
-  origin: DistillOriginRect | undefined,
-  overlayOrigin?: { readonly left: number; readonly top: number },
-): string {
+function computeScaleOrigin(stage: StageRect, origin: DistillOriginRect | undefined): string {
   if (
     origin === undefined
     || !Number.isFinite(origin.left)
@@ -231,15 +231,8 @@ export function computeScaleOrigin(
   ) {
     return '50% 50%'
   }
-  const overlayRect = overlayOrigin ?? (typeof document !== 'undefined'
-    ? document.querySelector('[data-shell-overlay]')?.getBoundingClientRect()
-    : undefined)
-  const stageLeft = (overlayRect?.left ?? 0) + stage.left
-  const stageTop = (overlayRect?.top ?? 0) + stage.top
-  const originCx = origin.left - stageLeft + origin.width / 2
-  const originCy = origin.top - stageTop + origin.height / 2
-  const x = Math.round(Math.max(0, Math.min(stage.width, originCx)))
-  const y = Math.round(Math.max(0, Math.min(stage.height, originCy)))
+  const x = Math.round(Math.max(0, Math.min(stage.width, origin.left - stage.viewportLeft + origin.width / 2)))
+  const y = Math.round(Math.max(0, Math.min(stage.height, origin.top - stage.viewportTop + origin.height / 2)))
   return `${x}px ${y}px`
 }
 
@@ -284,14 +277,11 @@ export function DistillStage({
   const [retryToken, setRetryToken] = useState(0)
   const [displayed, setDisplayed] = useState<DisplayedPreview | undefined>()
   const [stageRect, setStageRect] = useState<StageRect>(() => measureStageRect())
-  const [motionPhase, setMotionPhase] = useState<MotionPhase>(() => (prefersReducedMotion() ? 'open' : 'entering'))
+  const [closing, setClosing] = useState(false)
 
-  const surfaceRef = useRef<HTMLDivElement | null>(null)
   const aliveRef = useRef(true)
   const creatingRef = useRef(false)
   const closingRef = useRef(false)
-  const motionPhaseRef = useRef<MotionPhase>(motionPhase)
-  motionPhaseRef.current = motionPhase
   const displayedRef = useRef<DisplayedPreview | undefined>(undefined)
   const updateAbortRef = useRef<AbortController | undefined>(undefined)
   const updateSeqRef = useRef(0)
@@ -384,21 +374,18 @@ export function DistillStage({
     if (closingRef.current) return
     closingRef.current = true
     updateAbortRef.current?.abort()
-    const current = displayedRef.current
-    displayedRef.current = undefined
-    disposeDisplayed(current, true)
     onClose()
-  }, [disposeDisplayed, onClose])
+  }, [onClose])
 
   const requestClose = useCallback((): void => {
     if (creatingRef.current || closingRef.current) return
-    if (prefersReducedMotion() || motionPhaseRef.current === 'entering') {
+    if (prefersReducedMotion()) {
       finishCloseImmediate()
       return
     }
     closingRef.current = true
     updateAbortRef.current?.abort()
-    setMotionPhase('closing')
+    setClosing(true)
   }, [finishCloseImmediate])
 
   // Track exact mainPanel bounds relative to [data-shell-overlay].
@@ -406,7 +393,12 @@ export function DistillStage({
     const updateRect = () => {
       const next = measureStageRect()
       setStageRect(prev => (
-        prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.height === next.height
+        prev.left === next.left
+          && prev.top === next.top
+          && prev.width === next.width
+          && prev.height === next.height
+          && prev.viewportLeft === next.viewportLeft
+          && prev.viewportTop === next.viewportTop
           ? prev
           : next
       ))
@@ -425,50 +417,12 @@ export function DistillStage({
     }
   }, [])
 
-  // Enter smooth scale expansion once frame 0 has committed.
+  // Bounded fallback in case transform transitionend is skipped (e.g. hidden tab).
   useEffect(() => {
-    if (motionPhase !== 'entering') return
-    let raf1 = 0
-    let raf2 = 0
-    raf1 = requestAnimationFrame(() => {
-      raf2 = requestAnimationFrame(() => {
-        if (aliveRef.current && !closingRef.current) setMotionPhase('expanding')
-      })
-    })
-    return () => {
-      cancelAnimationFrame(raf1)
-      cancelAnimationFrame(raf2)
-    }
-  }, [motionPhase])
-
-  // Settle expanding/closing phases via transform transitionend plus bounded timeout fallback.
-  useEffect(() => {
-    if (motionPhase !== 'expanding' && motionPhase !== 'closing') return
-    const node = surfaceRef.current
-    let settled = false
-    const settle = () => {
-      if (settled) return
-      settled = true
-      if (!aliveRef.current) return
-      if (motionPhase === 'expanding') {
-        if (!closingRef.current) setMotionPhase('open')
-      } else {
-        const current = displayedRef.current
-        displayedRef.current = undefined
-        disposeDisplayed(current, true)
-        onClose()
-      }
-    }
-    const onEnd = (event: TransitionEvent) => {
-      if (event.target === node && event.propertyName === 'transform') settle()
-    }
-    node?.addEventListener('transitionend', onEnd)
-    const timer = setTimeout(settle, motionPhase === 'expanding' ? 340 : 260)
-    return () => {
-      node?.removeEventListener('transitionend', onEnd)
-      clearTimeout(timer)
-    }
-  }, [disposeDisplayed, motionPhase, onClose])
+    if (!closing) return
+    const timer = setTimeout(onClose, 260)
+    return () => { clearTimeout(timer) }
+  }, [closing, onClose])
 
   // Close on Escape (unless creating, composing, or dismissing an open Menu first).
   useEffect(() => {
@@ -517,13 +471,9 @@ export function DistillStage({
       updateAbortRef.current?.abort()
       const current = displayedRef.current
       displayedRef.current = undefined
-      if (current !== undefined) {
-        clearComposerBlock(current.id, current.block)
-        current.reference.release()
-        releasePreviewOnHost(current.id)
-      }
+      disposeDisplayed(current, true)
     }
-  }, [clearComposerBlock])
+  }, [disposeDisplayed])
 
   // Initial load: fetch preview metadata and mount initial ephemeral native session.
   useEffect(() => {
@@ -773,17 +723,11 @@ export function DistillStage({
     </div>
   )
 
-  const surfaceStyle = motionPhase === 'entering' || motionPhase === 'closing'
-    ? { transformOrigin: scaleOrigin, transform: 'scale(0)' }
-    : motionPhase === 'expanding'
-      ? { transformOrigin: scaleOrigin, transform: 'scale(1)' }
-      : undefined
-
   return (
     <section
       className="dsh-distill-stage"
       data-distill-stage=""
-      data-distill-motion={motionPhase}
+      data-distill-closing={closing ? '' : undefined}
       role="dialog"
       aria-modal="false"
       aria-label={t('modalTitle')}
@@ -792,174 +736,174 @@ export function DistillStage({
         top: `${stageRect.top}px`,
         width: `${stageRect.width}px`,
         height: `${stageRect.height}px`,
+        transformOrigin: scaleOrigin,
+      }}
+      onTransitionEnd={event => {
+        if (closing && event.target === event.currentTarget && event.propertyName === 'transform') {
+          onClose()
+        }
       }}
     >
-      <div
-        ref={surfaceRef}
-        className="dsh-distill-surface"
-        style={surfaceStyle}
-      >
-        <header className="dsh-distill-header" data-window-drag="">
-          <Tooltip label={t('back')} side="bottom">
-            <Button
-              className="dsh-distill-back"
-              size="sm"
-              data-distill-back=""
-              aria-label={t('back')}
-              disabled={creating}
-              onClick={requestClose}
-            >
-              <IconChevronLeftOutlineRegular size={16} />
-            </Button>
-          </Tooltip>
-          <input
-            id="dsh-distill-title-input"
-            className="dsh-distill-title-input"
-            type="text"
-            value={title}
-            maxLength={120}
-            disabled={phase !== 'ready' || creating || preview === undefined || preview.totalTurns === 0}
-            placeholder={t('titlePlaceholder')}
-            aria-label={t('titleLabel')}
-            onChange={event => {
-              setTitleEdited(true)
-              setTitle(event.target.value)
-            }}
-            onKeyDown={event => {
-              if (event.nativeEvent?.isComposing || event.keyCode === 229) return
-              if (event.key === 'Enter' && canCreate) {
-                event.preventDefault()
-                void handleConfirm()
-              }
-            }}
-          />
-          <div className="dsh-distill-header-trail">
-            {switchingPreview ? (
-              <span className="dsh-distill-updating" role="status" aria-label={t('updatingPreview')}>
-                <StateDot state="ongoing" size={10} />
-              </span>
-            ) : null}
-            <Tag>{t('previewBadge')}</Tag>
-          </div>
-        </header>
-
-        <div className="dsh-distill-transcript" data-distill-preview="">
-          {phase === 'loading' ? (
-            <div className="dsh-distill-note" role="status">
-              <StateDot state="ongoing" size={12} />
-              <span>{t('loading')}</span>
-            </div>
-          ) : phase === 'error' ? (
-            failureView
-          ) : preview === undefined || preview.totalTurns === 0 ? (
-            <div className="dsh-distill-empty" role="status">
-              <p>{t('emptyTurns')}</p>
-              <p className="dsh-distill-muted">{t('noTurnsHint')}</p>
-            </div>
-          ) : displayed === undefined ? (
-            <div className="dsh-distill-note" role="status">
-              <StateDot state="ongoing" size={12} />
-              <span>{t('loading')}</span>
-            </div>
-          ) : (
-            <SessionProvider key={displayed.id} session={displayed.reference} empty={() => failureView}>
-              {renderSlot(DISTILL_CONVERSATION_SLOT, { target: displayed.id, failure: failureView }, { fallback: failureView })}
-            </SessionProvider>
-          )}
+      <header className="dsh-distill-header" data-window-drag="">
+        <Tooltip label={t('back')} side="bottom">
+          <Button
+            className="dsh-distill-back"
+            size="sm"
+            data-distill-back=""
+            aria-label={t('back')}
+            disabled={creating}
+            onClick={requestClose}
+          >
+            <IconChevronLeftOutlineRegular size={16} />
+          </Button>
+        </Tooltip>
+        <input
+          id="dsh-distill-title-input"
+          className="dsh-distill-title-input"
+          type="text"
+          value={title}
+          maxLength={120}
+          disabled={phase !== 'ready' || creating || preview === undefined || preview.totalTurns === 0}
+          placeholder={t('titlePlaceholder')}
+          aria-label={t('titleLabel')}
+          onChange={event => {
+            setTitleEdited(true)
+            setTitle(event.target.value)
+          }}
+          onKeyDown={event => {
+            if (event.nativeEvent?.isComposing || event.keyCode === 229) return
+            if (event.key === 'Enter' && canCreate) {
+              event.preventDefault()
+              void handleConfirm()
+            }
+          }}
+        />
+        <div className="dsh-distill-header-trail">
+          {switchingPreview ? (
+            <span className="dsh-distill-updating" role="status" aria-label={t('updatingPreview')}>
+              <StateDot state="ongoing" size={10} />
+            </span>
+          ) : null}
+          <Tag>{t('previewBadge')}</Tag>
         </div>
+      </header>
 
-        <div className="dsh-distill-dock-seat">
-          <div className="dsh-distill-dock-card" data-distill-dock="" {...safeAttrs}>
-            {submitError !== undefined ? (
-              <div className="dsh-distill-error" role="alert">{submitError}</div>
-            ) : null}
-            <div className="dsh-distill-dock-controls">
-              <div className="dsh-distill-dock-left">
-                <SegmentedControl
-                  id="dsh-distill-tier"
-                  label={t('tierLabel')}
-                  value={level}
-                  options={tierOptions}
-                  disabled={phase !== 'ready' || preview === undefined || preview.totalTurns === 0 || creating}
-                  onChange={next => setLevel(next)}
+      <div className="dsh-distill-transcript" data-distill-preview="">
+        {phase === 'loading' ? (
+          <div className="dsh-distill-note" role="status">
+            <StateDot state="ongoing" size={12} />
+            <span>{t('loading')}</span>
+          </div>
+        ) : phase === 'error' ? (
+          failureView
+        ) : preview === undefined || preview.totalTurns === 0 ? (
+          <div className="dsh-distill-empty" role="status">
+            <p>{t('emptyTurns')}</p>
+            <p className="dsh-distill-muted">{t('noTurnsHint')}</p>
+          </div>
+        ) : displayed === undefined ? (
+          <div className="dsh-distill-note" role="status">
+            <StateDot state="ongoing" size={12} />
+            <span>{t('loading')}</span>
+          </div>
+        ) : (
+          <SessionProvider key={displayed.id} session={displayed.reference} empty={() => failureView}>
+            {renderSlot(DISTILL_CONVERSATION_SLOT, { target: displayed.id, failure: failureView }, { fallback: failureView })}
+          </SessionProvider>
+        )}
+      </div>
+
+      <div className="dsh-distill-dock-seat">
+        <div className="dsh-distill-dock-card" data-distill-dock="" {...safeAttrs}>
+          {submitError !== undefined ? (
+            <div className="dsh-distill-error" role="alert">{submitError}</div>
+          ) : null}
+          <div className="dsh-distill-dock-controls">
+            <div className="dsh-distill-dock-left">
+              <SegmentedControl
+                id="dsh-distill-tier"
+                label={t('tierLabel')}
+                value={level}
+                options={tierOptions}
+                disabled={phase !== 'ready' || preview === undefined || preview.totalTurns === 0 || creating}
+                onChange={next => setLevel(next)}
+              />
+              {preview !== undefined && preview.totalTurns > 0 ? (
+                <Menu
+                  open={turnMenuOpen}
+                  onClose={() => setTurnMenuOpen(false)}
+                  portal
+                  align="start"
+                  selectedId={String(throughTurn)}
+                  items={preview.turns.map(turn => ({
+                    id: String(turn.turn),
+                    label: `${t('cutpointOption', { turn: turn.turn, total: preview.totalTurns })} · ${turn.promptExcerpt}`,
+                  }))}
+                  onSelect={id => {
+                    setTurnMenuOpen(false)
+                    const parsed = Number(id)
+                    if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= preview.totalTurns) {
+                      setThroughTurn(parsed)
+                    }
+                  }}
+                  anchor={(
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={creating}
+                      aria-haspopup="menu"
+                      aria-expanded={turnMenuOpen}
+                      data-distill-cutpoint=""
+                      onClick={() => setTurnMenuOpen(open => !open)}
+                    >
+                      <span>{t('cutpointOption', { turn: throughTurn, total: preview.totalTurns })}</span>
+                      <IconChevronDownOutlineRegular size={12} />
+                    </Button>
+                  )}
                 />
-                {preview !== undefined && preview.totalTurns > 0 ? (
-                  <Menu
-                    open={turnMenuOpen}
-                    onClose={() => setTurnMenuOpen(false)}
-                    portal
-                    align="start"
-                    selectedId={String(throughTurn)}
-                    items={preview.turns.map(turn => ({
-                      id: String(turn.turn),
-                      label: `${t('cutpointOption', { turn: turn.turn, total: preview.totalTurns })} · ${turn.promptExcerpt}`,
-                    }))}
-                    onSelect={id => {
-                      setTurnMenuOpen(false)
-                      const parsed = Number(id)
-                      if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= preview.totalTurns) {
-                        setThroughTurn(parsed)
-                      }
-                    }}
-                    anchor={(
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={creating}
-                        aria-haspopup="menu"
-                        aria-expanded={turnMenuOpen}
-                        data-distill-cutpoint=""
-                        onClick={() => setTurnMenuOpen(open => !open)}
-                      >
-                        <span>{t('cutpointOption', { turn: throughTurn, total: preview.totalTurns })}</span>
-                        <IconChevronDownOutlineRegular size={12} />
-                      </Button>
-                    )}
-                  />
+              ) : null}
+            </div>
+            <div className="dsh-distill-dock-actions">
+              <Button variant="outline" size="sm" disabled={creating} onClick={requestClose}>
+                {t('cancel')}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                data-distill-confirm=""
+                disabled={!canCreate}
+                onClick={() => { void handleConfirm() }}
+              >
+                {creating ? t('creating') : t('create')}
+              </Button>
+            </div>
+          </div>
+
+          {preview !== undefined && preview.totalTurns > 0 ? (
+            <div className="dsh-distill-dock-meta">
+              <div className="dsh-distill-stats" data-distill-stats="" data-distill-tier={level}>
+                <span className="dsh-distill-stat-primary">
+                  {t('statsTokens', { after: stats.afterTokens, before: stats.sourceTokens })}
+                </span>
+                <span className="dsh-distill-stat-pill" data-saved={stats.savedPct > 0 ? 'true' : undefined}>
+                  {t('statsSaved', { percent: stats.savedPct })}
+                </span>
+                <span className="dsh-distill-stat-muted">
+                  {t('statsTools', { kept: stats.keptTools, folded: stats.foldedTools, dropped: stats.droppedTools })}
+                </span>
+                {stats.keptProblems > 0 ? (
+                  <span className="dsh-distill-stat-warn">
+                    {t('statsProblems', { count: stats.keptProblems })}
+                  </span>
                 ) : null}
               </div>
-              <div className="dsh-distill-dock-actions">
-                <Button variant="outline" size="sm" disabled={creating} onClick={requestClose}>
-                  {t('cancel')}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  data-distill-confirm=""
-                  disabled={!canCreate}
-                  onClick={() => { void handleConfirm() }}
-                >
-                  {creating ? t('creating') : t('create')}
-                </Button>
-              </div>
+              <span className="dsh-distill-tier-desc">{tierDescOf(level, t)}</span>
             </div>
-
-            {preview !== undefined && preview.totalTurns > 0 ? (
-              <div className="dsh-distill-dock-meta">
-                <div className="dsh-distill-stats" data-distill-stats="" data-distill-tier={level}>
-                  <span className="dsh-distill-stat-primary">
-                    {t('statsTokens', { after: stats.afterTokens, before: stats.sourceTokens })}
-                  </span>
-                  <span className="dsh-distill-stat-pill" data-saved={stats.savedPct > 0 ? 'true' : undefined}>
-                    {t('statsSaved', { percent: stats.savedPct })}
-                  </span>
-                  <span className="dsh-distill-stat-muted">
-                    {t('statsTools', { kept: stats.keptTools, folded: stats.foldedTools, dropped: stats.droppedTools })}
-                  </span>
-                  {stats.keptProblems > 0 ? (
-                    <span className="dsh-distill-stat-warn">
-                      {t('statsProblems', { count: stats.keptProblems })}
-                    </span>
-                  ) : null}
-                </div>
-                <span className="dsh-distill-tier-desc">{tierDescOf(level, t)}</span>
-              </div>
-            ) : (
-              <div className="dsh-distill-dock-meta">
-                <span className="dsh-distill-tier-desc">{t('sourceNote')}</span>
-              </div>
-            )}
-          </div>
+          ) : (
+            <div className="dsh-distill-dock-meta">
+              <span className="dsh-distill-tier-desc">{t('sourceNote')}</span>
+            </div>
+          )}
         </div>
       </div>
     </section>
