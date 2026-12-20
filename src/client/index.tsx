@@ -35,7 +35,7 @@ import {
   type DistillStageRequest,
 } from './distill-stage.js'
 import { DISTILL_NS, distillLabels } from './locales.js'
-import { isDistillPreviewSessionId } from './modal-helpers.js'
+import { isDistillPreviewSessionId } from '../lib/distill-protocol.js'
 
 const ASSISTANT_ACTIONS_SLOT = 'conversation.chat.assistant-actions'
 const OVERLAY_SLOT = 'shell.overlay'

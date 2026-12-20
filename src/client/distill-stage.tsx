@@ -48,9 +48,9 @@ import {
   DISTILL_PREVIEW_SESSION_PATH,
   type DistillCreateResponse,
   type DistillLevel,
+  type DistillPreviewResponse,
   type DistillPreviewSessionResponse,
-} from './modal-helpers.js'
-import type { DistillPreviewResponse } from '../lib/distill-protocol.js'
+} from '../lib/distill-protocol.js'
 import { DISTILL_NS, type DistillT } from './locales.js'
 
 export const DISTILL_CONVERSATION_SLOT = 'dshSessionDistill.conversation'
@@ -154,21 +154,18 @@ export function NativeDistillConversation({
   )
 }
 
-function tierLabelOf(level: DistillLevel, t: DistillT): string {
-  if (level === 'outline') return t('tierOutline')
-  if (level === 'summary') return t('tierSummary')
-  return t('tierDetailed')
-}
-
-function tierDescOf(level: DistillLevel, t: DistillT): string {
-  if (level === 'outline') return t('tierDescOutline')
-  if (level === 'summary') return t('tierDescSummary')
-  return t('tierDescDetailed')
+const TIER_TEXT_KEYS: Readonly<Record<DistillLevel, {
+  readonly label: 'tierOutline' | 'tierSummary' | 'tierDetailed'
+  readonly desc: 'tierDescOutline' | 'tierDescSummary' | 'tierDescDetailed'
+}>> = {
+  outline: { label: 'tierOutline', desc: 'tierDescOutline' },
+  summary: { label: 'tierSummary', desc: 'tierDescSummary' },
+  detailed: { label: 'tierDetailed', desc: 'tierDescDetailed' },
 }
 
 function defaultTitle(sourceTitle: string, level: DistillLevel, t: DistillT): string {
   const base = sourceTitle.trim()
-  const suffix = tierLabelOf(level, t)
+  const suffix = t(TIER_TEXT_KEYS[level].label)
   const combined = base === '' ? suffix : `${base} · ${suffix}`
   return combined.length > 120 ? `${combined.slice(0, 119)}…` : combined
 }
@@ -285,8 +282,7 @@ export function DistillStage({
   const displayedRef = useRef<DisplayedPreview | undefined>(undefined)
   const updateAbortRef = useRef<AbortController | undefined>(undefined)
   const updateSeqRef = useRef(0)
-  const initialPreviewRef = useRef<{ level: DistillLevel; throughTurn: number } | undefined>(undefined)
-  const skipNextUpdateRef = useRef(false)
+  const mountedConditionRef = useRef<{ level: DistillLevel; throughTurn: number } | undefined>(undefined)
   const initialPanelRef = useRef<string | null>(getLayout()?.panelInfo?.getSnapshot().activePanelId ?? null)
   const initialMainSessionRef = useRef<string | undefined>(mainRetainedSessionId(getSessions()))
   const titleRef = useRef(title)
@@ -369,6 +365,29 @@ export function DistillStage({
       throw error
     }
   }, [getSessions])
+
+  const activatePreviewSession = useCallback(async (
+    previewSessionId: string,
+    signal: AbortSignal,
+    isCurrent: () => boolean,
+  ): Promise<DisplayedPreview | undefined> => {
+    try {
+      const reference = await retainPreviewSession(previewSessionId, signal)
+      if (!isCurrent()) {
+        reference.release()
+        releasePreviewOnHost(previewSessionId)
+        return undefined
+      }
+      return {
+        id: previewSessionId as SessionId,
+        reference,
+        block: holdComposerBlock(previewSessionId as SessionId),
+      }
+    } catch (error) {
+      releasePreviewOnHost(previewSessionId)
+      throw error
+    }
+  }, [holdComposerBlock, retainPreviewSession])
 
   const finishCloseImmediate = useCallback((): void => {
     if (closingRef.current) return
@@ -483,7 +502,8 @@ export function DistillStage({
     setSubmitError(undefined)
     setTitleEdited(false)
     setSwitchingPreview(false)
-    initialPreviewRef.current = undefined
+    mountedConditionRef.current = undefined
+    const isCurrent = () => aliveRef.current && !controller.signal.aborted
     const params = new URLSearchParams({
       sessionId: request.sessionId,
       locale,
@@ -498,7 +518,7 @@ export function DistillStage({
       signal: controller.signal,
     }).then(async response => {
       const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewResponse> & { error?: string } | undefined
-      if (!aliveRef.current || controller.signal.aborted) {
+      if (!isCurrent()) {
         if (payload?.previewSessionId) releasePreviewOnHost(payload.previewSessionId)
         return
       }
@@ -514,24 +534,16 @@ export function DistillStage({
       let mounted: DisplayedPreview | undefined
       if (next.totalTurns > 0 && typeof next.previewSessionId === 'string') {
         try {
-          const reference = await retainPreviewSession(next.previewSessionId, controller.signal)
-          if (!aliveRef.current || controller.signal.aborted) {
-            reference.release()
-            releasePreviewOnHost(next.previewSessionId)
-            return
-          }
-          const block = holdComposerBlock(next.previewSessionId as SessionId)
-          mounted = { id: next.previewSessionId as SessionId, reference, block }
+          mounted = await activatePreviewSession(next.previewSessionId, controller.signal, isCurrent)
+          if (mounted === undefined) return
         } catch {
-          releasePreviewOnHost(next.previewSessionId)
-          if (!aliveRef.current || controller.signal.aborted) return
+          if (!isCurrent()) return
           setErrorText(t('loadFailed'))
           setPhase('error')
           return
         }
       }
-      initialPreviewRef.current = { level: initialLevel, throughTurn: initialTurn }
-      skipNextUpdateRef.current = true
+      mountedConditionRef.current = { level: initialLevel, throughTurn: initialTurn }
       setPreview(next)
       setLevel(initialLevel)
       setThroughTurn(initialTurn)
@@ -539,14 +551,14 @@ export function DistillStage({
       if (mounted !== undefined) swapDisplayed(mounted, true)
       setPhase('ready')
     }).catch(error => {
-      if (controller.signal.aborted || !aliveRef.current) return
+      if (!isCurrent()) return
       setErrorText(error instanceof Error ? `${t('loadFailed')} (${error.message})` : t('loadFailed'))
       setPhase('error')
     })
     return () => {
       controller.abort()
     }
-  }, [holdComposerBlock, locale, request.anchorMessageId, request.sessionId, retainPreviewSession, retryToken, swapDisplayed, t])
+  }, [activatePreviewSession, locale, request.anchorMessageId, request.sessionId, retryToken, swapDisplayed, t])
 
   // Keep default title synced until manually edited.
   useEffect(() => {
@@ -558,19 +570,16 @@ export function DistillStage({
   // Swap the ephemeral preview Session whenever tier or turn cutpoint changes.
   useEffect(() => {
     if (phase !== 'ready' || preview === undefined || preview.totalTurns === 0) return
-    if (skipNextUpdateRef.current) {
-      skipNextUpdateRef.current = false
+    const mounted = mountedConditionRef.current
+    if (mounted !== undefined && mounted.level === level && mounted.throughTurn === throughTurn && displayedRef.current !== undefined) {
       return
     }
-    const init = initialPreviewRef.current
-    if (init !== undefined && init.level === level && init.throughTurn === throughTurn && displayedRef.current !== undefined) {
-      return
-    }
-    initialPreviewRef.current = undefined
+    mountedConditionRef.current = undefined
     updateAbortRef.current?.abort()
     const controller = new AbortController()
     updateAbortRef.current = controller
     const seq = ++updateSeqRef.current
+    const isCurrent = () => aliveRef.current && !controller.signal.aborted && seq === updateSeqRef.current
     setSwitchingPreview(true)
     setSubmitError(undefined)
 
@@ -588,7 +597,7 @@ export function DistillStage({
       }),
     }).then(async response => {
       const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewSessionResponse> & { error?: string } | undefined
-      if (!aliveRef.current || controller.signal.aborted || seq !== updateSeqRef.current) {
+      if (!isCurrent()) {
         if (payload?.previewSessionId) releasePreviewOnHost(payload.previewSessionId)
         return
       }
@@ -597,35 +606,26 @@ export function DistillStage({
         setSwitchingPreview(false)
         return
       }
-      const nextId = payload.previewSessionId
       try {
-        const reference = await retainPreviewSession(nextId, controller.signal)
-        if (!aliveRef.current || controller.signal.aborted || seq !== updateSeqRef.current) {
-          reference.release()
-          releasePreviewOnHost(nextId)
-          return
-        }
-        const block = holdComposerBlock(nextId as SessionId)
-        swapDisplayed({ id: nextId as SessionId, reference, block }, true)
+        const nextEntry = await activatePreviewSession(payload.previewSessionId, controller.signal, isCurrent)
+        if (nextEntry === undefined) return
+        swapDisplayed(nextEntry, true)
         setSwitchingPreview(false)
       } catch {
-        releasePreviewOnHost(nextId)
-        if (!aliveRef.current || controller.signal.aborted || seq !== updateSeqRef.current) return
+        if (!isCurrent()) return
         setSubmitError(t('loadFailed'))
         setSwitchingPreview(false)
       }
     }).catch(() => {
-      if (controller.signal.aborted || !aliveRef.current || seq !== updateSeqRef.current) return
+      if (!isCurrent()) return
       setSubmitError(t('loadFailed'))
       setSwitchingPreview(false)
     })
-  }, [holdComposerBlock, level, locale, phase, preview, request.sessionId, retainPreviewSession, swapDisplayed, throughTurn, t])
+  }, [activatePreviewSession, level, locale, phase, preview, request.sessionId, swapDisplayed, throughTurn, t])
 
-  const tierOptions = useMemo<readonly SegmentedControlOption<DistillLevel>[]>(() => [
-    { value: 'outline', label: t('tierOutline') },
-    { value: 'summary', label: t('tierSummary') },
-    { value: 'detailed', label: t('tierDetailed') },
-  ], [t])
+  const tierOptions = useMemo<readonly SegmentedControlOption<DistillLevel>[]>(() => (
+    (['outline', 'summary', 'detailed'] as const).map(value => ({ value, label: t(TIER_TEXT_KEYS[value].label) }))
+  ), [t])
 
   const selectedTurns = useMemo(() => {
     if (preview === undefined) return []
@@ -897,7 +897,7 @@ export function DistillStage({
                   </span>
                 ) : null}
               </div>
-              <span className="dsh-distill-tier-desc">{tierDescOf(level, t)}</span>
+              <span className="dsh-distill-tier-desc">{t(TIER_TEXT_KEYS[level].desc)}</span>
             </div>
           ) : (
             <div className="dsh-distill-dock-meta">

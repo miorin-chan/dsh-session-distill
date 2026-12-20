@@ -17,7 +17,6 @@ import type {
   DistillPreviewResponse,
   DistillTierPreview,
   DistillTurnPreview,
-  DistillTurnPreviewItem,
 } from './distill-protocol.js'
 
 export const REASONING_MAX_CHARS = 1_200
@@ -25,7 +24,6 @@ export const ROUTINE_TOOL_MAX_CHARS = 2_400
 export const PROBLEM_TOOL_MAX_CHARS_SUMMARY = 2_400
 export const PROBLEM_TOOL_MAX_CHARS_DETAILED = 6_000
 export const READ_META_MAX_LINES = 40
-const PREVIEW_TEXT_MAX_CHARS = 280
 const EXIT_CODE_RE = /\n?\[exit code: (-?\d+)\]\s*$/
 
 const EPHEMERAL_SNAPSHOT_KINDS = new Set([
@@ -51,6 +49,15 @@ const CORE_KINDS = new Set([
   'user-approval',
   'compact-checkpoint',
 ])
+const STATE_EVENT_ORDER = [
+  'agent-preset/selected',
+  'model/selection',
+  'workspace-root/change',
+  'plan/mode',
+  'permission/preset',
+  'sandbox/mode',
+  'approval/policy',
+] as const
 
 type InputClass = 'ephemeral-env' | 'core' | 'instructions' | 'other' | 'notice'
 
@@ -73,19 +80,11 @@ interface TodoEntry {
 }
 
 interface SessionStateSnapshot {
-  readonly agentPresetSelected?: { readonly agentPreset: string }
-  readonly modelSelection?: Record<string, unknown>
-  readonly workspaceRoot?: { readonly cwd: string; readonly host?: Record<string, unknown> }
-  readonly planMode?: { readonly active: boolean }
-  readonly permissionPreset?: { readonly preset: string }
-  readonly sandboxMode?: { readonly mode: string }
-  readonly approvalPolicy?: { readonly policy: string }
+  readonly events: ReadonlyMap<string, Record<string, unknown>>
   readonly todos?: readonly TodoEntry[]
 }
 
 interface ExtractedInputMessage {
-  readonly seq: number
-  readonly id?: string
   readonly source: Record<string, unknown>
   readonly inputClass: InputClass
   readonly content: readonly Record<string, unknown>[]
@@ -99,7 +98,6 @@ interface ExtractedTool {
   readonly rawMeta?: Record<string, unknown>
   readonly rawError?: Record<string, unknown>
   readonly isError: boolean
-  readonly exitCode?: number
   readonly problem: boolean
   readonly resultText: string
   readonly resultBlocks: readonly Record<string, unknown>[]
@@ -108,7 +106,6 @@ interface ExtractedTool {
 }
 
 interface ExtractedAssistant {
-  readonly id?: string
   readonly source?: Record<string, unknown>
   readonly content: readonly Record<string, unknown>[]
   readonly texts: readonly string[]
@@ -125,11 +122,10 @@ type TurnEntry =
 
 interface SettledTurn {
   readonly turn: number
-  readonly sourceTurn: number
   readonly endedReason: Record<string, unknown>
   readonly endedReasonLabel: string
   readonly entries: readonly TurnEntry[]
-  readonly trailingGoalChanges: readonly Record<string, unknown>[]
+  readonly trailingGoalChanges: Record<string, unknown>[]
   readonly promptExcerpt: string
   readonly hasFinalReply: boolean
   readonly toolCount: number
@@ -138,13 +134,6 @@ interface SettledTurn {
   readonly turnMessageIds: readonly string[]
   readonly stateSnapshot: SessionStateSnapshot
   readonly sourceTokens: number
-}
-
-interface AnalyzedSession {
-  readonly sourceTitle: string
-  readonly preTurnGoalChanges: readonly Record<string, unknown>[]
-  readonly turns: readonly SettledTurn[]
-  readonly defaultThroughTurn: number
 }
 
 interface PlannedTool {
@@ -180,7 +169,6 @@ interface PlannedTurn {
   readonly foldedTools: number
   readonly droppedTools: number
   readonly keptProblems: number
-  readonly items: readonly DistillTurnPreviewItem[]
 }
 
 export interface AnalyzeOptions {
@@ -210,17 +198,16 @@ export interface BuildDistilledResult {
   readonly keptProblems: number
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
 
-function cloneJson<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T
-}
+const nonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value !== ''
 
-function isZh(locale: string | undefined): boolean {
-  return typeof locale === 'string' && locale.toLowerCase().startsWith('zh')
-}
+const cloneJson = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+
+const isZh = (locale: string | undefined): boolean =>
+  typeof locale === 'string' && locale.toLowerCase().startsWith('zh')
 
 function normalizeTodoStatus(raw: unknown): TodoEntry['status'] {
   const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
@@ -243,11 +230,8 @@ export function estimateTextTokens(text: string): number {
       || (code >= 0x3040 && code <= 0x30FF)
       || (code >= 0xAC00 && code <= 0xD7AF)
       || (code >= 0x3400 && code <= 0x4DBF)
-    ) {
-      cjk += 1
-    } else {
-      other += 1
-    }
+    ) cjk += 1
+    else other += 1
   }
   return Math.ceil(cjk * 1.15 + other / 3.8)
 }
@@ -295,9 +279,7 @@ export function trimHeadTail(text: string, maxChars: number, preserveExitCode: b
     }
   }
   const budget = Math.max(40, maxChars - exitSuffix.length)
-  if (body.length <= budget) {
-    return { text: `${body}${exitSuffix}`, shortened: false }
-  }
+  if (body.length <= budget) return { text: `${body}${exitSuffix}`, shortened: false }
   const marker = `\n... [truncated ${body.length - budget} chars] ...\n`
   const inner = Math.max(20, budget - marker.length)
   const headLen = Math.ceil(inner * 0.65)
@@ -308,30 +290,24 @@ export function trimHeadTail(text: string, maxChars: number, preserveExitCode: b
 
 function singleLineExcerpt(text: string, maxChars: number): string {
   const clean = text.replace(/\s+/g, ' ').trim()
-  if (clean.length <= maxChars) return clean
-  return `${clean.slice(0, Math.max(1, maxChars - 1))}…`
+  return clean.length <= maxChars ? clean : `${clean.slice(0, Math.max(1, maxChars - 1))}…`
 }
 
-function textOfBlocks(blocks: readonly Record<string, unknown>[]): string {
-  return blocks
-    .filter(block => block.type === 'text' && typeof block.text === 'string')
-    .map(block => block.text as string)
+const textOfBlocks = (blocks: readonly Record<string, unknown>[]): string =>
+  blocks
+    .filter((block): block is { type: 'text'; text: string } => block.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
     .join('\n')
     .trim()
-}
-
-function basenameLike(filePath: string): string {
-  const clean = filePath.replace(/[\\/]+$/, '')
-  const parts = clean.split(/[\\/]/)
-  return parts[parts.length - 1] || filePath
-}
 
 function toolLabelOf(name: string, argsRaw: string): string {
   try {
     const parsed: unknown = JSON.parse(argsRaw)
     if (isRecord(parsed)) {
       if ((name === 'read' || name === 'edit' || name === 'write') && typeof parsed.file_path === 'string') {
-        return `${name} ${basenameLike(parsed.file_path)}`
+        const clean = parsed.file_path.replace(/[\\/]+$/, '')
+        const parts = clean.split(/[\\/]/)
+        return `${name} ${parts[parts.length - 1] || parsed.file_path}`
       }
       if (name === 'bash') {
         const desc = typeof parsed.description === 'string' && parsed.description.trim() !== ''
@@ -356,32 +332,26 @@ function toolLabelOf(name: string, argsRaw: string): string {
 
 function formatFoldedDigest(tools: readonly ExtractedTool[], locale: string | undefined): string {
   const labels = tools.slice(0, 6).map(tool => tool.label)
-  const extra = tools.length > 6 ? (isZh(locale) ? ` 等共 ${tools.length} 项` : ` (+${tools.length - 6} more)`) : ''
   if (isZh(locale)) {
+    const extra = tools.length > 6 ? ` 等共 ${tools.length} 项` : ''
     return `[已折叠 ${tools.length} 个常规工具：${labels.join('、')}${extra}]`
   }
+  const extra = tools.length > 6 ? ` (+${tools.length - 6} more)` : ''
   return `[Folded ${tools.length} routine tool${tools.length === 1 ? '' : 's'}: ${labels.join(', ')}${extra}]`
 }
 
-function formatNoReplyNote(reasonLabel: string, locale: string | undefined): string {
-  return isZh(locale)
+const formatNoReplyNote = (reasonLabel: string, locale: string | undefined): string =>
+  isZh(locale)
     ? `[本轮无最终文本回复 · 结束原因：${reasonLabel}]`
     : `[No final text reply · Ended: ${reasonLabel}]`
-}
-
-function endedReasonLabelOf(reason: Record<string, unknown>): string {
-  return typeof reason.kind === 'string' ? reason.kind : 'completed'
-}
 
 /** Preserve `source` verbatim except lifting retired V3 `{ kind: 'plugin', plugin }` wrappers. */
 function normalizeInputSource(source: Record<string, unknown>): Record<string, unknown> {
-  const cloned = cloneJson(source)
-  if (cloned.kind === 'plugin' && typeof cloned.plugin === 'string' && cloned.plugin !== '') {
-    const plugin = cloned.plugin
-    delete cloned.plugin
-    cloned.kind = `plugin:${plugin}`
+  if (source.kind === 'plugin' && nonEmptyString(source.plugin)) {
+    const { plugin, ...rest } = source
+    return { ...rest, kind: `plugin:${plugin}` }
   }
-  return cloned
+  return source
 }
 
 function classifyInputSource(
@@ -415,12 +385,12 @@ function assistantSourceOf(
   level: DistillLevel,
   stripReplayState: boolean,
 ): Record<string, unknown> {
-  if (source === undefined || source.kind !== 'model' || typeof source.provider !== 'string' || typeof source.model !== 'string') {
+  if (source?.kind !== 'model' || typeof source.provider !== 'string' || typeof source.model !== 'string') {
     return { kind: 'model', provider: 'distill', model: level }
   }
-  const copy = cloneJson(source)
-  if (stripReplayState) delete copy.replayState
-  return copy
+  if (!stripReplayState || !('replayState' in source)) return source
+  const { replayState: _, ...rest } = source
+  return rest
 }
 
 function boundToolMeta(
@@ -429,23 +399,20 @@ function boundToolMeta(
   maxChars: number,
 ): Record<string, unknown> | undefined {
   if (meta === undefined) return undefined
-  const next = cloneJson(meta)
-  if (name === 'read' && Array.isArray(next.lines) && next.lines.length > READ_META_MAX_LINES) {
-    next.lines = next.lines.slice(0, READ_META_MAX_LINES)
+  if (name === 'read' && Array.isArray(meta.lines) && meta.lines.length > READ_META_MAX_LINES) {
+    return { ...meta, lines: meta.lines.slice(0, READ_META_MAX_LINES) }
   }
-  if ((name === 'edit' || name === 'write') && Array.isArray(next.diffs)) {
-    next.diffs = next.diffs.map(item => {
-      if (!isRecord(item)) return item
-      const oldText = typeof item.oldText === 'string'
-        ? trimHeadTail(item.oldText, maxChars, false).text
-        : item.oldText
-      const newText = typeof item.newText === 'string'
-        ? trimHeadTail(item.newText, maxChars, false).text
-        : item.newText
-      return { ...item, oldText, newText }
-    })
+  if ((name === 'edit' || name === 'write') && Array.isArray(meta.diffs)) {
+    return {
+      ...meta,
+      diffs: meta.diffs.map(item => isRecord(item) ? {
+        ...item,
+        oldText: typeof item.oldText === 'string' ? trimHeadTail(item.oldText, maxChars, false).text : item.oldText,
+        newText: typeof item.newText === 'string' ? trimHeadTail(item.newText, maxChars, false).text : item.newText,
+      } : item),
+    }
   }
-  return next
+  return meta
 }
 
 /** Replay `surfaceOp` markers over raw events and return the active surface seq set. */
@@ -454,283 +421,160 @@ function foldSurfaceSeqs(events: readonly RawSessionEvent[]): Set<number> {
   for (const event of events) {
     if (event.surfaceOp === 'append') {
       surface.push(event.seq)
-      continue
-    }
-    if (isRecord(event.surfaceOp) && event.surfaceOp.op === 'replace') {
+    } else if (isRecord(event.surfaceOp) && event.surfaceOp.op === 'replace') {
       const start = surface.indexOf(event.surfaceOp.startSeq as number)
       const end = surface.indexOf(event.surfaceOp.endSeq as number)
-      if (start >= 0 && end >= start) {
-        surface.splice(start, end - start + 1, event.seq)
-      }
+      if (start >= 0 && end >= start) surface.splice(start, end - start + 1, event.seq)
     }
   }
   return new Set(surface)
 }
 
-function collectOffloadedImages(
-  events: readonly RawSessionEvent[],
-  surfaceSeqs: ReadonlySet<number>,
-): Map<number, Set<number>> {
-  const offloaded = new Map<number, Set<number>>()
-  for (const event of events) {
-    if (event.type !== 'image/offload' || !isRecord(event.data) || !Array.isArray(event.data.targets)) continue
-    for (const target of event.data.targets) {
-      if (
-        !isRecord(target)
-        || typeof target.seq !== 'number'
-        || !surfaceSeqs.has(target.seq)
-        || !Array.isArray(target.imageIndexes)
-      ) {
-        continue
-      }
-      let indexes = offloaded.get(target.seq)
-      if (indexes === undefined) {
-        indexes = new Set<number>()
-        offloaded.set(target.seq, indexes)
-      }
-      for (const index of target.imageIndexes) {
-        if (typeof index === 'number' && Number.isSafeInteger(index) && index >= 0) {
-          indexes.add(index)
-        }
-      }
-    }
-  }
-  return offloaded
-}
-
 function applyOffloadedImages(
   blocks: readonly Record<string, unknown>[],
   indexes: ReadonlySet<number> | undefined,
-): Record<string, unknown>[] {
-  if (indexes === undefined || indexes.size === 0) return blocks.map(cloneJson)
+): readonly Record<string, unknown>[] {
+  if (indexes === undefined || indexes.size === 0) return blocks
   let imageIndex = 0
-  return blocks.map(block => {
-    const copy = cloneJson(block)
-    if (copy.type === 'image') {
-      if (indexes.has(imageIndex)) copy.offloaded = true
-      imageIndex += 1
-    }
-    return copy
-  })
+  return blocks.map(block => (
+    block.type !== 'image' ? block : indexes.has(imageIndex++) ? { ...block, offloaded: true } : block
+  ))
 }
 
-interface MutableSessionState {
-  agentPresetSelected?: { readonly agentPreset: string }
-  modelSelection?: Record<string, unknown>
-  workspaceRoot?: { readonly cwd: string; readonly host?: Record<string, unknown> }
-  hasExplicitWorkspaceRoot: boolean
-  planMode?: { readonly active: boolean }
-  permissionPreset?: { readonly preset: string }
-  sandboxMode?: { readonly mode: string }
-  approvalPolicy?: { readonly policy: string }
-  todos?: readonly TodoEntry[]
+function toolResultCallId(message: Record<string, unknown> | undefined): string | undefined {
+  if (typeof message?.toolCallId === 'string') return message.toolCallId
+  return isRecord(message?.source) && typeof message.source.callId === 'string'
+    ? message.source.callId
+    : undefined
 }
 
-function snapshotSessionState(state: MutableSessionState): SessionStateSnapshot {
-  return {
-    ...(state.agentPresetSelected === undefined ? {} : { agentPresetSelected: cloneJson(state.agentPresetSelected) }),
-    ...(state.modelSelection === undefined ? {} : { modelSelection: cloneJson(state.modelSelection) }),
-    ...(state.workspaceRoot === undefined ? {} : { workspaceRoot: cloneJson(state.workspaceRoot) }),
-    ...(state.planMode === undefined ? {} : { planMode: cloneJson(state.planMode) }),
-    ...(state.permissionPreset === undefined ? {} : { permissionPreset: cloneJson(state.permissionPreset) }),
-    ...(state.sandboxMode === undefined ? {} : { sandboxMode: cloneJson(state.sandboxMode) }),
-    ...(state.approvalPolicy === undefined ? {} : { approvalPolicy: cloneJson(state.approvalPolicy) }),
-    ...(state.todos === undefined ? {} : { todos: state.todos.map(item => ({ ...item })) }),
+function recordStateEvent(
+  eventType: string,
+  data: Record<string, unknown>,
+  state: { readonly events: Map<string, Record<string, unknown>>; hasExplicitWorkspaceRoot: boolean },
+): boolean {
+  switch (eventType) {
+    case 'agent-preset/selected':
+      if (nonEmptyString(data.agentPreset)) state.events.set(eventType, { agentPreset: data.agentPreset })
+      return true
+    case 'model/selection':
+      state.events.set(eventType, data)
+      return true
+    case 'workspace-root/change':
+      if (nonEmptyString(data.cwd)) {
+        state.events.set(eventType, { cwd: data.cwd, ...(isRecord(data.host) ? { host: data.host } : {}) })
+        state.hasExplicitWorkspaceRoot = true
+      }
+      return true
+    case 'working-directory/change':
+      if (!state.hasExplicitWorkspaceRoot && nonEmptyString(data.cwd)) {
+        state.events.set('workspace-root/change', { cwd: data.cwd })
+      }
+      return true
+    case 'plan/mode':
+      if (typeof data.active === 'boolean') {
+        if (data.active) state.events.set(eventType, { active: true })
+        else state.events.delete(eventType)
+      }
+      return true
+    case 'permission/preset':
+      if (nonEmptyString(data.preset)) state.events.set(eventType, { preset: data.preset })
+      return true
+    case 'sandbox/mode':
+      if (nonEmptyString(data.mode)) state.events.set(eventType, { mode: data.mode })
+      return true
+    case 'approval/policy':
+      if (nonEmptyString(data.policy)) state.events.set(eventType, { policy: data.policy })
+      return true
+    default:
+      return false
   }
 }
 
 function trailingAssistantTail(assistants: readonly ExtractedAssistant[]): {
-  readonly startIndex: number
   readonly texts: string[]
   readonly source?: Record<string, unknown>
 } {
   const texts: string[] = []
-  let startIndex = assistants.length
   for (let i = assistants.length - 1; i >= 0; i -= 1) {
     const entry = assistants[i]!
     if (entry.hadToolCalls && texts.length > 0) break
-    if (entry.texts.length > 0) {
-      texts.unshift(...entry.texts)
-      startIndex = i
-    }
+    if (entry.texts.length > 0) texts.unshift(...entry.texts)
     if (entry.hadToolCalls) break
   }
-  const last = assistants.at(-1)
-  return {
-    startIndex,
-    texts,
-    ...(last?.source === undefined ? {} : { source: last.source }),
-  }
+  const source = assistants.at(-1)?.source
+  return { texts, ...(source === undefined ? {} : { source }) }
 }
 
-function analyzeEvents(events: readonly RawSessionEvent[], anchorMessageId?: string): AnalyzedSession {
+function preIndexEvents(events: readonly RawSessionEvent[], surfaceSeqs: ReadonlySet<number>) {
+  const offloadedImages = new Map<number, Set<number>>()
+  const toolCalls = new Map<string, { readonly name: string; readonly arguments: string }>()
+  const toolResults = new Map<string, { readonly seq: number; readonly data: Record<string, unknown>; readonly message: Record<string, unknown> }>()
+  const deliverables = new Map<string, readonly Record<string, unknown>[]>()
+  let inTurn = false
+
+  for (const event of events) {
+    const data = isRecord(event.data) ? event.data : {}
+    if (event.type === 'turn/start') { inTurn = true; continue }
+    if (event.type === 'turn/end') { inTurn = false; continue }
+    if (event.type === 'image/offload' && Array.isArray(data.targets)) {
+      for (const target of data.targets) {
+        if (!isRecord(target) || typeof target.seq !== 'number' || !surfaceSeqs.has(target.seq) || !Array.isArray(target.imageIndexes)) continue
+        let indexes = offloadedImages.get(target.seq)
+        if (indexes === undefined) offloadedImages.set(target.seq, (indexes = new Set()))
+        for (const index of target.imageIndexes) {
+          if (typeof index === 'number' && Number.isSafeInteger(index) && index >= 0) indexes.add(index)
+        }
+      }
+      continue
+    }
+    if (!inTurn) continue
+    if (event.type === 'tool/call' && typeof data.callId === 'string') {
+      toolCalls.set(data.callId, {
+        name: typeof data.name === 'string' ? data.name : 'tool',
+        arguments: typeof data.arguments === 'string' ? data.arguments : '{}',
+      })
+    } else if (event.type === 'tool/result' && surfaceSeqs.has(event.seq)) {
+      const message = isRecord(data.message) ? data.message : undefined
+      const callId = toolResultCallId(message)
+      if (message !== undefined && callId !== undefined) {
+        toolResults.set(callId, { seq: event.seq, data, message })
+      }
+    } else if (event.type === 'deliverables/presented' && typeof data.callId === 'string' && Array.isArray(data.files)) {
+      deliverables.set(data.callId, data.files.filter(isRecord))
+    }
+  }
+  return { offloadedImages, toolCalls, toolResults, deliverables }
+}
+
+function analyzeEvents(events: readonly RawSessionEvent[], anchorMessageId?: string) {
   const surfaceSeqs = foldSurfaceSeqs(events)
-  const offloadedImages = collectOffloadedImages(events, surfaceSeqs)
+  const index = preIndexEvents(events, surfaceSeqs)
+  const sessionState = {
+    events: new Map<string, Record<string, unknown>>(),
+    hasExplicitWorkspaceRoot: false,
+  }
+  let todos: readonly TodoEntry[] | undefined
   let sourceTitle = ''
   const preTurnGoalChanges: Record<string, unknown>[] = []
-  const sessionState: MutableSessionState = { hasExplicitWorkspaceRoot: false }
+  const turns: SettledTurn[] = []
 
-  interface WorkingAssistant {
-    readonly id?: string
-    readonly source?: Record<string, unknown>
-    readonly content: Record<string, unknown>[]
-    readonly advertisedCallIds: string[]
-    readonly texts: string[]
-    readonly mediaBlocks: Record<string, unknown>[]
-    readonly hadToolCalls: boolean
-  }
-
-  type WorkingEntry =
-    | { readonly kind: 'goal-change'; readonly data: Record<string, unknown> }
-    | { readonly kind: 'input'; readonly input: ExtractedInputMessage }
-    | { readonly kind: 'assistant'; readonly assistant: WorkingAssistant }
-
-  interface WorkingTurn {
-    sourceTurn: number
-    entries: WorkingEntry[]
-    trailingGoalChanges: Record<string, unknown>[]
-    turnMessageIds: string[]
-    toolCallsById: Map<string, { readonly callId: string; readonly name: string; readonly arguments: string }>
-    toolResultsById: Map<string, { readonly event: RawSessionEvent; readonly message: Record<string, unknown> }>
-    deliverablesByCallId: Map<string, readonly Record<string, unknown>[]>
+  interface ActiveTurn {
+    readonly sourceTurn: number
+    readonly entries: TurnEntry[]
+    readonly inputs: ExtractedInputMessage[]
+    readonly assistants: ExtractedAssistant[]
+    readonly turnMessageIds: string[]
     hasPlanWrite: boolean
-    endedReason?: Record<string, unknown>
     sourceTokens: number
+    toolCount: number
+    problemToolCount: number
   }
+  let active: ActiveTurn | undefined
+  const callOwnerTurn = new Map<string, ActiveTurn>()
 
-  const turns: (SettledTurn & { trailingGoalChanges: Record<string, unknown>[] })[] = []
-  let active: WorkingTurn | undefined
-  const callIdToTurn = new Map<string, WorkingTurn>()
-
-  const appendOrphanGoalChange = (data: Record<string, unknown>): void => {
-    const target = turns.at(-1)?.trailingGoalChanges ?? preTurnGoalChanges
-    target.push(data)
-  }
-
-  const pushGoalChange = (data: Record<string, unknown>): void => {
-    const cloned = cloneJson(data)
-    if (active !== undefined) active.entries.push({ kind: 'goal-change', data: cloned })
-    else appendOrphanGoalChange(cloned)
-  }
-
-  const getOrCreateTurn = (turnNum: number): WorkingTurn => {
-    if (active !== undefined && active.sourceTurn === turnNum) return active
-    active = {
-      sourceTurn: turnNum,
-      entries: [],
-      trailingGoalChanges: [],
-      turnMessageIds: [],
-      toolCallsById: new Map(),
-      toolResultsById: new Map(),
-      deliverablesByCallId: new Map(),
-      hasPlanWrite: false,
-      sourceTokens: 0,
-    }
-    return active
-  }
-
-  const finalizeTurn = (working: WorkingTurn): void => {
-    const entries: TurnEntry[] = []
-    let hasInput = false
-    let hasAssistant = false
-    let toolCount = 0
-    let problemToolCount = 0
-    const inputs: ExtractedInputMessage[] = []
-    const assistants: ExtractedAssistant[] = []
-
-    for (const entry of working.entries) {
-      if (entry.kind === 'goal-change') {
-        entries.push(entry)
-        continue
-      }
-      if (entry.kind === 'input') {
-        hasInput = true
-        inputs.push(entry.input)
-        entries.push(entry)
-        continue
-      }
-      const raw = entry.assistant
-      const tools: ExtractedTool[] = []
-      let hadDroppedToolCalls = false
-      for (const callId of raw.advertisedCallIds) {
-        const call = working.toolCallsById.get(callId)
-        const resultEntry = working.toolResultsById.get(callId)
-        if (call === undefined || resultEntry === undefined) {
-          hadDroppedToolCalls = true
-          continue
-        }
-        const resultData = isRecord(resultEntry.event.data) ? resultEntry.event.data : {}
-        const rawBlocks = Array.isArray(resultEntry.message.content)
-          ? resultEntry.message.content.filter(isRecord)
-          : []
-        const resultBlocks = applyOffloadedImages(rawBlocks, offloadedImages.get(resultEntry.event.seq))
-        const resultText = textOfBlocks(resultBlocks)
-        const exitCode = parseExitCode(resultText)
-        const isError = resultEntry.message.isError === true
-        const rawError = isRecord(resultData.error) ? cloneJson(resultData.error) : undefined
-        const problem = isError || rawError !== undefined || (exitCode !== undefined && exitCode !== 0)
-        const presentedFiles = working.deliverablesByCallId.get(callId)
-        toolCount += 1
-        if (problem) problemToolCount += 1
-        tools.push({
-          callId,
-          name: call.name,
-          arguments: call.arguments,
-          ...(isRecord(resultData.meta) ? { rawMeta: cloneJson(resultData.meta) } : {}),
-          ...(rawError === undefined ? {} : { rawError }),
-          isError,
-          ...(exitCode === undefined ? {} : { exitCode }),
-          problem,
-          resultText,
-          resultBlocks,
-          ...(presentedFiles === undefined ? {} : { presentedFiles }),
-          label: toolLabelOf(call.name, call.arguments),
-        })
-      }
-      const assistant: ExtractedAssistant = {
-        ...(raw.id === undefined ? {} : { id: raw.id }),
-        ...(raw.source === undefined ? {} : { source: raw.source }),
-        content: raw.content,
-        texts: raw.texts,
-        mediaBlocks: raw.mediaBlocks,
-        hadToolCalls: raw.hadToolCalls,
-        hadDroppedToolCalls,
-        tools,
-      }
-      hasAssistant = true
-      assistants.push(assistant)
-      entries.push({ kind: 'assistant', assistant })
-    }
-
-    if (!hasInput && !hasAssistant) {
-      // Preserve chronological goal/change records even when a turn is fully shadowed.
-      for (const entry of working.entries) {
-        if (entry.kind === 'goal-change') appendOrphanGoalChange(entry.data)
-      }
-      return
-    }
-
-    const humanInput = inputs.find(input => input.source.kind === 'user' && input.text !== '')
-    const fallbackInput = inputs.find(input => input.inputClass !== 'ephemeral-env' && input.text !== '')
-    const endedReason = working.endedReason ?? { kind: 'completed' }
-    const hasFinalReply = trailingAssistantTail(assistants).texts.length > 0
-
-    turns.push({
-      turn: turns.length + 1,
-      sourceTurn: working.sourceTurn,
-      endedReason,
-      endedReasonLabel: endedReasonLabelOf(endedReason),
-      entries,
-      trailingGoalChanges: working.trailingGoalChanges,
-      promptExcerpt: singleLineExcerpt(humanInput?.text || fallbackInput?.text || '(attachment)', 100),
-      hasFinalReply,
-      toolCount,
-      problemToolCount,
-      hasPlan: working.hasPlanWrite,
-      turnMessageIds: working.turnMessageIds,
-      stateSnapshot: snapshotSessionState(sessionState),
-      sourceTokens: Math.max(working.sourceTokens, 1),
-    })
+  const pushOrphanGoal = (data: Record<string, unknown>): void => {
+    ;(turns.at(-1)?.trailingGoalChanges ?? preTurnGoalChanges).push(data)
   }
 
   for (const event of events) {
@@ -739,196 +583,176 @@ function analyzeEvents(events: readonly RawSessionEvent[], anchorMessageId?: str
       sourceTitle = data.title.trim()
       continue
     }
-    if (event.type === 'agent-preset/selected' && typeof data.agentPreset === 'string' && data.agentPreset !== '') {
-      sessionState.agentPresetSelected = { agentPreset: data.agentPreset }
-      continue
-    }
-    if (event.type === 'model/selection') {
-      sessionState.modelSelection = cloneJson(data)
-      continue
-    }
-    if (event.type === 'workspace-root/change' && typeof data.cwd === 'string' && data.cwd !== '') {
-      sessionState.workspaceRoot = {
-        cwd: data.cwd,
-        ...(isRecord(data.host) ? { host: cloneJson(data.host) } : {}),
-      }
-      sessionState.hasExplicitWorkspaceRoot = true
-      continue
-    }
-    if (event.type === 'working-directory/change' && !sessionState.hasExplicitWorkspaceRoot && typeof data.cwd === 'string' && data.cwd !== '') {
-      sessionState.workspaceRoot = { cwd: data.cwd }
-      continue
-    }
-    if (event.type === 'plan/mode' && typeof data.active === 'boolean') {
-      sessionState.planMode = { active: data.active }
-      continue
-    }
-    if (event.type === 'permission/preset' && typeof data.preset === 'string' && data.preset !== '') {
-      sessionState.permissionPreset = { preset: data.preset }
-      continue
-    }
-    if (event.type === 'sandbox/mode' && typeof data.mode === 'string' && data.mode !== '') {
-      sessionState.sandboxMode = { mode: data.mode }
-      continue
-    }
-    if (event.type === 'approval/policy' && typeof data.policy === 'string' && data.policy !== '') {
-      sessionState.approvalPolicy = { policy: data.policy }
-      continue
-    }
+    if (recordStateEvent(event.type, data, sessionState)) continue
     if (event.type === 'todo/write' && Array.isArray(data.todos)) {
-      const normalized = data.todos
+      todos = data.todos
         .filter(isRecord)
         .filter(item => typeof item.content === 'string' && item.content.trim() !== '')
         .map(item => ({ content: item.content as string, status: normalizeTodoStatus(item.status) }))
-      sessionState.todos = normalized
-      if (active !== undefined && normalized.length > 0) active.hasPlanWrite = true
+      if (active !== undefined && todos.length > 0) active.hasPlanWrite = true
       continue
     }
     if (event.type === 'goal/change') {
-      pushGoalChange(data)
+      if (active !== undefined) active.entries.push({ kind: 'goal-change', data })
+      else pushOrphanGoal(data)
       continue
     }
     if (event.type === 'turn/start') {
       const turnNum = typeof data.turn === 'number' ? data.turn : turns.length + 1
-      active = getOrCreateTurn(turnNum)
+      if (active === undefined || active.sourceTurn !== turnNum) {
+        active = {
+          sourceTurn: turnNum,
+          entries: [],
+          inputs: [],
+          assistants: [],
+          turnMessageIds: [],
+          hasPlanWrite: false,
+          sourceTokens: 0,
+          toolCount: 0,
+          problemToolCount: 0,
+        }
+      }
       continue
     }
     if (event.type === 'turn/end') {
-      if (active !== undefined) {
-        active.endedReason = isRecord(data.reason) ? cloneJson(data.reason) : { kind: 'completed' }
-        const finished = active
-        active = undefined
-        finalizeTurn(finished)
+      if (active === undefined) continue
+      const finished = active
+      active = undefined
+      if (finished.inputs.length === 0 && finished.assistants.length === 0) {
+        // Preserve chronological goal/change records even when a turn is fully shadowed.
+        for (const entry of finished.entries) {
+          if (entry.kind === 'goal-change') pushOrphanGoal(entry.data)
+        }
+        continue
       }
+      const humanInput = finished.inputs.find(input => input.source.kind === 'user' && input.text !== '')
+      const fallbackInput = finished.inputs.find(input => input.inputClass !== 'ephemeral-env' && input.text !== '')
+      const endedReason = isRecord(data.reason) ? data.reason : { kind: 'completed' }
+      turns.push({
+        turn: turns.length + 1,
+        endedReason,
+        endedReasonLabel: typeof endedReason.kind === 'string' ? endedReason.kind : 'completed',
+        entries: finished.entries,
+        trailingGoalChanges: [],
+        promptExcerpt: singleLineExcerpt(humanInput?.text || fallbackInput?.text || '(attachment)', 100),
+        hasFinalReply: trailingAssistantTail(finished.assistants).texts.length > 0,
+        toolCount: finished.toolCount,
+        problemToolCount: finished.problemToolCount,
+        hasPlan: finished.hasPlanWrite,
+        turnMessageIds: finished.turnMessageIds,
+        stateSnapshot: { events: new Map(sessionState.events), ...(todos === undefined ? {} : { todos }) },
+        sourceTokens: Math.max(finished.sourceTokens, 1),
+      })
       continue
     }
     if (active === undefined) continue
-
     if (event.type === 'tool/call' && typeof data.callId === 'string') {
-      active.toolCallsById.set(data.callId, {
-        callId: data.callId,
-        name: typeof data.name === 'string' ? data.name : 'tool',
-        arguments: typeof data.arguments === 'string' ? data.arguments : '{}',
-      })
-      callIdToTurn.set(data.callId, active)
-      continue
-    }
-    if (event.type === 'deliverables/presented' && typeof data.callId === 'string' && Array.isArray(data.files)) {
-      const owner = callIdToTurn.get(data.callId) ?? active
-      owner.deliverablesByCallId.set(data.callId, data.files.filter(isRecord).map(cloneJson))
-      continue
-    }
-    if (event.type === 'user/message') {
-      if (!surfaceSeqs.has(event.seq)) continue
+      callOwnerTurn.set(data.callId, active)
+    } else if (event.type === 'user/message' && surfaceSeqs.has(event.seq)) {
       const rawContent = Array.isArray(data.content) ? data.content.filter(isRecord) : []
-      const content = applyOffloadedImages(rawContent, offloadedImages.get(event.seq))
-      const rawSource = isRecord(data.source) ? data.source : { kind: 'user' }
-      const source = normalizeInputSource(rawSource)
-      const id = typeof data.id === 'string' ? data.id : undefined
-      if (id !== undefined) active.turnMessageIds.push(id)
-      active.entries.push({
-        kind: 'input',
-        input: {
-          seq: event.seq,
-          ...(id === undefined ? {} : { id }),
-          source,
-          inputClass: classifyInputSource(source, content),
-          content,
-          text: textOfBlocks(content),
-        },
-      })
+      const content = applyOffloadedImages(rawContent, index.offloadedImages.get(event.seq))
+      const source = normalizeInputSource(isRecord(data.source) ? data.source : { kind: 'user' })
+      if (typeof data.id === 'string') active.turnMessageIds.push(data.id)
+      const input: ExtractedInputMessage = {
+        source,
+        inputClass: classifyInputSource(source, content),
+        content,
+        text: textOfBlocks(content),
+      }
+      active.inputs.push(input)
+      active.entries.push({ kind: 'input', input })
       active.sourceTokens += estimateBlocksTokens(content)
-      continue
-    }
-    if (event.type === 'assistant/message') {
-      if (!surfaceSeqs.has(event.seq)) continue
+    } else if (event.type === 'assistant/message' && surfaceSeqs.has(event.seq)) {
       const message = isRecord(data.message) ? data.message : undefined
       if (message === undefined) continue
-      const content = Array.isArray(message.content) ? message.content.filter(isRecord).map(cloneJson) : []
+      const content = Array.isArray(message.content) ? message.content.filter(isRecord) : []
+      if (typeof message.id === 'string') active.turnMessageIds.push(message.id)
       active.sourceTokens += estimateBlocksTokens(content)
-      const id = typeof message.id === 'string' ? message.id : undefined
-      if (id !== undefined) active.turnMessageIds.push(id)
-      const advertisedCallIds: string[] = []
       const texts: string[] = []
       const mediaBlocks: Record<string, unknown>[] = []
+      const tools: ExtractedTool[] = []
       let hadToolCalls = false
+      let hadDroppedToolCalls = false
       for (const block of content) {
         if (block.type === 'tool-call') {
           hadToolCalls = true
-          if (typeof block.id === 'string') advertisedCallIds.push(block.id)
+          const callId = typeof block.id === 'string' ? block.id : undefined
+          const call = callId === undefined ? undefined : index.toolCalls.get(callId)
+          const res = callId === undefined ? undefined : index.toolResults.get(callId)
+          if (callId === undefined || call === undefined || res === undefined) {
+            hadDroppedToolCalls = true
+            continue
+          }
+          const rawBlocks = Array.isArray(res.message.content) ? res.message.content.filter(isRecord) : []
+          const resultBlocks = applyOffloadedImages(rawBlocks, index.offloadedImages.get(res.seq))
+          const resultText = textOfBlocks(resultBlocks)
+          const exitCode = parseExitCode(resultText)
+          const isError = res.message.isError === true
+          const rawError = isRecord(res.data.error) ? res.data.error : undefined
+          const problem = isError || rawError !== undefined || (exitCode !== undefined && exitCode !== 0)
+          const presentedFiles = index.deliverables.get(callId)
+          active.toolCount += 1
+          if (problem) active.problemToolCount += 1
+          tools.push({
+            callId,
+            name: call.name,
+            arguments: call.arguments,
+            ...(isRecord(res.data.meta) ? { rawMeta: res.data.meta } : {}),
+            ...(rawError === undefined ? {} : { rawError }),
+            isError,
+            problem,
+            resultText,
+            resultBlocks,
+            ...(presentedFiles === undefined ? {} : { presentedFiles }),
+            label: toolLabelOf(call.name, call.arguments),
+          })
         } else if (block.type === 'text') {
           if (typeof block.text === 'string' && block.text.trim() !== '') texts.push(block.text)
         } else if (block.type !== 'reasoning') {
-          mediaBlocks.push(cloneJson(block))
+          mediaBlocks.push(block)
         }
       }
-      active.entries.push({
-        kind: 'assistant',
-        assistant: {
-          ...(id === undefined ? {} : { id }),
-          ...(isRecord(message.source) ? { source: cloneJson(message.source) } : {}),
-          content,
-          advertisedCallIds,
-          texts,
-          mediaBlocks,
-          hadToolCalls,
-        },
-      })
-      continue
-    }
-    if (event.type === 'tool/result') {
-      if (!surfaceSeqs.has(event.seq)) continue
+      const assistant: ExtractedAssistant = {
+        ...(isRecord(message.source) ? { source: message.source } : {}),
+        content,
+        texts,
+        mediaBlocks,
+        hadToolCalls,
+        hadDroppedToolCalls,
+        tools,
+      }
+      active.assistants.push(assistant)
+      active.entries.push({ kind: 'assistant', assistant })
+    } else if (event.type === 'tool/result' && surfaceSeqs.has(event.seq)) {
       const message = isRecord(data.message) ? data.message : undefined
-      const callId = typeof message?.toolCallId === 'string'
-        ? message.toolCallId
-        : isRecord(message?.source) && typeof message.source.callId === 'string'
-          ? message.source.callId
-          : undefined
-      if (message === undefined || callId === undefined) continue
-      const owner = callIdToTurn.get(callId) ?? active
-      owner.toolResultsById.set(callId, { event, message })
-      const rawContent = Array.isArray(message.content) ? message.content.filter(isRecord) : []
-      const content = applyOffloadedImages(rawContent, offloadedImages.get(event.seq))
-      owner.sourceTokens += estimateBlocksTokens(content)
+      const callId = toolResultCallId(message)
+      if (message !== undefined && callId !== undefined) {
+        const rawBlocks = Array.isArray(message.content) ? message.content.filter(isRecord) : []
+        const owner = callOwnerTurn.get(callId) ?? active
+        owner.sourceTokens += estimateBlocksTokens(applyOffloadedImages(rawBlocks, index.offloadedImages.get(event.seq)))
+      }
     }
   }
 
-  let defaultThroughTurn = turns.length
-  if (anchorMessageId !== undefined && anchorMessageId !== '') {
-    const matched = turns.find(turn => turn.turnMessageIds.includes(anchorMessageId))
-    if (matched !== undefined) defaultThroughTurn = matched.turn
-  }
-
-  return { sourceTitle, preTurnGoalChanges, turns, defaultThroughTurn }
+  const matched = anchorMessageId ? turns.find(turn => turn.turnMessageIds.includes(anchorMessageId)) : undefined
+  return { sourceTitle, preTurnGoalChanges, turns, defaultThroughTurn: matched?.turn ?? turns.length }
 }
 
 function buildTrimmedToolResultBlocks(
   tool: ExtractedTool,
   maxChars: number,
-): { readonly blocks: Record<string, unknown>[]; readonly shortened: boolean; readonly textExcerpt: string } {
-  const hasText = tool.resultBlocks.some(block => block.type === 'text' && typeof block.text === 'string')
-  if (!hasText) {
-    const blocks = tool.resultBlocks.map(cloneJson)
-    return { blocks, shortened: false, textExcerpt: blocks.length > 0 ? '[media]' : '' }
+): readonly Record<string, unknown>[] {
+  if (!tool.resultBlocks.some(block => block.type === 'text' && typeof block.text === 'string')) {
+    return tool.resultBlocks
   }
   const trimmed = trimHeadTail(tool.resultText, maxChars, tool.name === 'bash')
-  const blocks: Record<string, unknown>[] = []
   let emittedText = false
-  for (const block of tool.resultBlocks) {
-    if (block.type === 'text' && typeof block.text === 'string') {
-      if (!emittedText) {
-        blocks.push({ type: 'text', text: trimmed.text })
-        emittedText = true
-      }
-    } else {
-      blocks.push(cloneJson(block))
-    }
-  }
-  return {
-    blocks,
-    shortened: trimmed.shortened,
-    textExcerpt: singleLineExcerpt(trimmed.text, PREVIEW_TEXT_MAX_CHARS),
-  }
+  return tool.resultBlocks.flatMap(block => {
+    if (block.type !== 'text' || typeof block.text !== 'string') return [block]
+    if (emittedText) return []
+    emittedText = true
+    return [{ type: 'text', text: trimmed.text }]
+  })
 }
 
 function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string | undefined): PlannedTurn {
@@ -939,66 +763,47 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
     if (entry.input.inputClass !== 'ephemeral-env' && firstNonEphemeralInputIndex === undefined) {
       firstNonEphemeralInputIndex = index
     }
-    if (keepInputForLevel(entry.input.inputClass, level)) {
-      keptInputIndices.add(index)
-    }
+    if (keepInputForLevel(entry.input.inputClass, level)) keptInputIndices.add(index)
   })
   if (keptInputIndices.size === 0 && firstNonEphemeralInputIndex !== undefined) {
     keptInputIndices.add(firstNonEphemeralInputIndex)
   }
-  const synthesizeEmptyPrompt = keptInputIndices.size === 0 && firstNonEphemeralInputIndex === undefined
 
   interface Segment {
     leading: LeadingItem[]
     assistants: ExtractedAssistant[]
     trailingGoalChanges: Record<string, unknown>[]
   }
-
   const segments: Segment[] = []
   let current: Segment = { leading: [], assistants: [], trailingGoalChanges: [] }
-  let pendingGoalChanges: Record<string, unknown>[] = []
+  let pendingGoals: Record<string, unknown>[] = []
+  const flushGoalsTo = (target: 'leading' | 'trailing'): void => {
+    if (target === 'leading') current.leading.push(...pendingGoals.map(data => ({ kind: 'goal-change' as const, data })))
+    else current.trailingGoalChanges.push(...pendingGoals)
+    pendingGoals = []
+  }
 
   turn.entries.forEach((entry, index) => {
-    if (entry.kind === 'goal-change') {
-      pendingGoalChanges.push(entry.data)
-      return
-    }
+    if (entry.kind === 'goal-change') { pendingGoals.push(entry.data); return }
     if (entry.kind === 'input') {
       if (!keptInputIndices.has(index)) return
       if (current.assistants.length > 0) {
-        current.trailingGoalChanges.push(...pendingGoalChanges)
-        pendingGoalChanges = []
+        flushGoalsTo('trailing')
         segments.push(current)
         current = { leading: [], assistants: [], trailingGoalChanges: [] }
       }
-      for (const data of pendingGoalChanges) current.leading.push({ kind: 'goal-change', data })
-      pendingGoalChanges = []
+      flushGoalsTo('leading')
       current.leading.push({ kind: 'input', input: entry.input })
       return
     }
-    if (pendingGoalChanges.length > 0) {
-      if (current.assistants.length === 0) {
-        for (const data of pendingGoalChanges) current.leading.push({ kind: 'goal-change', data })
-      } else {
-        current.trailingGoalChanges.push(...pendingGoalChanges)
-      }
-      pendingGoalChanges = []
-    }
+    if (pendingGoals.length > 0) flushGoalsTo(current.assistants.length === 0 ? 'leading' : 'trailing')
     current.assistants.push(entry.assistant)
   })
-  if (pendingGoalChanges.length > 0) {
-    current.trailingGoalChanges.push(...pendingGoalChanges)
-  }
-  if (synthesizeEmptyPrompt) {
+  flushGoalsTo('trailing')
+  if (keptInputIndices.size === 0 && firstNonEphemeralInputIndex === undefined) {
     current.leading.unshift({
       kind: 'input',
-      input: {
-        seq: -1,
-        source: { kind: 'user' },
-        inputClass: 'core',
-        content: [{ type: 'text', text: '(empty prompt)' }],
-        text: '(empty prompt)',
-      },
+      input: { source: { kind: 'user' }, inputClass: 'core', content: [{ type: 'text', text: '(empty prompt)' }], text: '(empty prompt)' },
     })
   }
   if (current.leading.length > 0 || current.assistants.length > 0 || current.trailingGoalChanges.length > 0 || segments.length === 0) {
@@ -1006,7 +811,6 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
   }
 
   const steps: PlannedStep[] = []
-  const items: DistillTurnPreviewItem[] = []
   let tokens = 0
   let keptTools = 0
   let foldedTools = 0
@@ -1015,19 +819,6 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
   let nextToolSeq = 1
   let remainingReasoningChars = REASONING_MAX_CHARS
 
-  const recordLeading = (leading: readonly LeadingItem[]): void => {
-    for (const item of leading) {
-      if (item.kind !== 'input') continue
-      tokens += estimateBlocksTokens(item.input.content)
-      const isHuman = item.input.source.kind === 'user'
-      items.push({
-        role: isHuman ? 'user' : 'context',
-        label: isHuman ? 'user' : String(item.input.source.kind ?? 'context'),
-        text: singleLineExcerpt(item.input.text || '(attachment)', PREVIEW_TEXT_MAX_CHARS),
-      })
-    }
-  }
-
   const planTool = (tool: ExtractedTool): PlannedTool => {
     keptTools += 1
     if (tool.problem) keptProblems += 1
@@ -1035,25 +826,18 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
       ? (level === 'summary' ? PROBLEM_TOOL_MAX_CHARS_SUMMARY : PROBLEM_TOOL_MAX_CHARS_DETAILED)
       : ROUTINE_TOOL_MAX_CHARS
     const callId = `distill-t${turn.turn}-${nextToolSeq++}`
-    const trimmed = buildTrimmedToolResultBlocks(tool, maxChars)
+    const blocks = buildTrimmedToolResultBlocks(tool, maxChars)
     const meta = boundToolMeta(tool.name, tool.rawMeta, maxChars)
     const isError = tool.name === 'bash' ? false : tool.isError
-    tokens += 8 + estimateTextTokens(tool.name) + estimateTextTokens(tool.arguments) + estimateBlocksTokens(trimmed.blocks)
-    items.push({
-      role: tool.problem ? 'problem' : 'tool',
-      label: tool.label,
-      text: trimmed.textExcerpt,
-      ...(trimmed.shortened ? { shortened: true } : {}),
-      ...(tool.exitCode === undefined ? {} : { exitCode: tool.exitCode }),
-    })
+    tokens += 8 + estimateTextTokens(tool.name) + estimateTextTokens(tool.arguments) + estimateBlocksTokens(blocks)
     return {
       callId,
       name: tool.name,
       arguments: tool.arguments,
       ...(meta === undefined ? {} : { meta }),
-      ...(!isError || tool.rawError === undefined ? {} : { error: cloneJson(tool.rawError) }),
+      ...(!isError || tool.rawError === undefined ? {} : { error: tool.rawError }),
       isError,
-      blocks: trimmed.blocks,
+      blocks,
       ...(tool.presentedFiles === undefined ? {} : { presentedFiles: tool.presentedFiles }),
     }
   }
@@ -1064,69 +848,6 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
     const digest = formatFoldedDigest(routineTools, locale)
     tokens += estimateTextTokens(digest) + 2
     blocks.push({ type: 'text', text: digest })
-    items.push({ role: 'digest', label: `×${routineTools.length}`, text: digest })
-  }
-
-  const pushReplyItem = (texts: readonly string[], hasMedia: boolean): void => {
-    const joined = texts.join('\n\n').trim()
-    if (joined !== '') {
-      items.push({ role: 'reply', label: 'assistant', text: singleLineExcerpt(joined, PREVIEW_TEXT_MAX_CHARS) })
-    } else if (hasMedia) {
-      items.push({ role: 'reply', label: 'assistant', text: '[media]' })
-    }
-  }
-
-  const appendReplyOrNote = (
-    blocks: Record<string, unknown>[],
-    texts: readonly string[],
-    hasMedia: boolean,
-    emitNoReplyNote: boolean,
-  ): void => {
-    const joined = texts.join('\n\n').trim()
-    if (joined !== '') {
-      blocks.push({ type: 'text', text: joined })
-      items.push({ role: 'reply', label: 'assistant', text: singleLineExcerpt(joined, PREVIEW_TEXT_MAX_CHARS) })
-    } else if (emitNoReplyNote) {
-      const note = formatNoReplyNote(turn.endedReasonLabel, locale)
-      blocks.push({ type: 'text', text: note })
-      items.push({ role: 'reply', label: 'assistant', text: note })
-    } else if (hasMedia) {
-      items.push({ role: 'reply', label: 'assistant', text: '[media]' })
-    }
-  }
-
-  const pushFallbackOrLeading = (
-    target: PlannedStep[],
-    leading: readonly LeadingItem[],
-    goalChangesAfter: readonly Record<string, unknown>[],
-    source: Record<string, unknown> | undefined,
-    isFinalSegment: boolean,
-  ): void => {
-    if (isFinalSegment) {
-      const blocks: Record<string, unknown>[] = []
-      appendReplyOrNote(blocks, [], false, true)
-      tokens += estimateBlocksTokens(blocks)
-      target.push({
-        leading,
-        assistant: { blocks, source: assistantSourceOf(source, level, true) },
-        tools: [],
-        goalChangesAfter,
-      })
-    } else if (leading.length > 0 || goalChangesAfter.length > 0) {
-      target.push({ leading, tools: [], goalChangesAfter })
-    }
-  }
-
-  const attachTrailingGoalChanges = (
-    segmentSteps: PlannedStep[],
-    goalChanges: readonly Record<string, unknown>[],
-  ): void => {
-    if (goalChanges.length === 0) return
-    const last = segmentSteps[segmentSteps.length - 1]!
-    segmentSteps[segmentSteps.length - 1] = {
-      ...last,
-      goalChangesAfter: [...last.goalChangesAfter, ...goalChanges],
-    }
   }
 
   for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
@@ -1136,76 +857,40 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
     const takeLeading = (): readonly LeadingItem[] => {
       if (!leadingPending) return []
       leadingPending = false
-      recordLeading(segment.leading)
+      for (const item of segment.leading) {
+        if (item.kind === 'input') tokens += estimateBlocksTokens(item.input.content)
+      }
       return segment.leading
     }
 
+    const segmentSteps: PlannedStep[] = []
     if (level === 'detailed') {
-      const segmentSteps: PlannedStep[] = []
       for (const assistant of segment.assistants) {
         const toolById = new Map(assistant.tools.map(tool => [tool.callId, tool]))
         const blocks: Record<string, unknown>[] = []
         const plannedTools: PlannedTool[] = []
         let modified = assistant.hadDroppedToolCalls
-        const reasoningTexts: string[] = []
-        let reasoningShortened = false
-        const replyTexts: string[] = []
-        let hasMedia = false
-
         for (const block of assistant.content) {
           if (block.type === 'reasoning') {
             if (typeof block.text === 'string' && block.text.trim() !== '' && remainingReasoningChars >= 40) {
               const trimmed = trimHeadTail(block.text, remainingReasoningChars, false)
               remainingReasoningChars = Math.max(0, remainingReasoningChars - trimmed.text.length)
-              if (trimmed.shortened) {
-                modified = true
-                reasoningShortened = true
-              }
+              if (trimmed.shortened) modified = true
               blocks.push({ type: 'reasoning', text: trimmed.text })
-              reasoningTexts.push(trimmed.text)
-            } else {
-              modified = true
-            }
-            continue
-          }
-          if (block.type === 'tool-call') {
-            const rawId = typeof block.id === 'string' ? block.id : undefined
-            const matched = rawId === undefined ? undefined : toolById.get(rawId)
-            if (matched === undefined) {
-              modified = true
-              continue
-            }
+            } else modified = true
+          } else if (block.type === 'tool-call') {
+            modified = true
+            const matched = typeof block.id === 'string' ? toolById.get(block.id) : undefined
+            if (matched === undefined) continue
             const planned = planTool(matched)
             plannedTools.push(planned)
-            modified = true
-            blocks.push({
-              type: 'tool-call',
-              id: planned.callId,
-              name: planned.name,
-              arguments: planned.arguments,
-            })
-            continue
+            blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
+          } else {
+            blocks.push(block)
           }
-          if (block.type === 'text') {
-            if (typeof block.text === 'string' && block.text.trim() !== '') replyTexts.push(block.text)
-            blocks.push(cloneJson(block))
-            continue
-          }
-          hasMedia = true
-          blocks.push(cloneJson(block))
-        }
-
-        if (reasoningTexts.length > 0) {
-          items.push({
-            role: 'reasoning',
-            label: 'reasoning',
-            text: singleLineExcerpt(reasoningTexts.join('\n'), PREVIEW_TEXT_MAX_CHARS),
-            ...(reasoningShortened ? { shortened: true } : {}),
-          })
         }
         if (blocks.length === 0) continue
         tokens += estimateBlocksTokens(blocks)
-        pushReplyItem(replyTexts, hasMedia)
         segmentSteps.push({
           leading: takeLeading(),
           assistant: { blocks, source: assistantSourceOf(assistant.source, level, modified) },
@@ -1213,46 +898,38 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
           goalChangesAfter: [],
         })
       }
-
-      if (segmentSteps.length === 0) {
-        pushFallbackOrLeading(steps, takeLeading(), segment.trailingGoalChanges, segment.assistants.at(-1)?.source, isFinalSegment)
-      } else {
-        attachTrailingGoalChanges(segmentSteps, segment.trailingGoalChanges)
-        steps.push(...segmentSteps)
-      }
-      continue
-    }
-
-    if (level === 'summary') {
-      const segmentSteps: PlannedStep[] = []
+    } else {
+      const keepProblems = level === 'summary'
       const pendingRoutine: ExtractedTool[] = []
       const pendingMedia: Record<string, unknown>[] = []
-      let lastEmittedAssistantIdx = -1
-
+      let lastEmittedIdx = -1
       for (let i = 0; i < segment.assistants.length; i += 1) {
         const assistant = segment.assistants[i]!
+        if (!keepProblems) {
+          droppedTools += assistant.tools.length
+          pendingMedia.push(...assistant.mediaBlocks)
+          continue
+        }
         const problemTools = assistant.tools.filter(tool => tool.problem)
         const routineTools = assistant.tools.filter(tool => !tool.problem)
         if (problemTools.length === 0) {
           pendingRoutine.push(...routineTools)
-          pendingMedia.push(...assistant.mediaBlocks.map(cloneJson))
+          pendingMedia.push(...assistant.mediaBlocks)
           continue
         }
         const blocks: Record<string, unknown>[] = []
         pushDigest(pendingRoutine, blocks)
         pendingRoutine.length = 0
-        const stepMedia = [...pendingMedia, ...assistant.mediaBlocks.map(cloneJson)]
+        blocks.push(...pendingMedia, ...assistant.mediaBlocks)
         pendingMedia.length = 0
-        blocks.push(...stepMedia)
         if (assistant.texts.length > 0) blocks.push({ type: 'text', text: assistant.texts.join('\n\n') })
         const plannedTools = problemTools.map(planTool)
         for (const planned of plannedTools) {
           blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
         }
         tokens += estimateBlocksTokens(blocks)
-        pushReplyItem(assistant.texts, stepMedia.length > 0)
         pendingRoutine.push(...routineTools)
-        lastEmittedAssistantIdx = i
+        lastEmittedIdx = i
         segmentSteps.push({
           leading: takeLeading(),
           assistant: { blocks, source: assistantSourceOf(assistant.source, level, true) },
@@ -1260,15 +937,15 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
           goalChangesAfter: [],
         })
       }
-
-      const tail = trailingAssistantTail(segment.assistants.slice(lastEmittedAssistantIdx + 1))
-      const hasClosingPayload = pendingRoutine.length > 0 || pendingMedia.length > 0 || tail.texts.length > 0
-      const needNoReplyNote = isFinalSegment && !hasClosingPayload
-
-      if (hasClosingPayload || needNoReplyNote) {
+      const tail = trailingAssistantTail(segment.assistants.slice(lastEmittedIdx + 1))
+      const hasClosing = pendingRoutine.length > 0 || pendingMedia.length > 0 || tail.texts.length > 0
+      const needNote = isFinalSegment && !hasClosing
+      if (hasClosing || needNote) {
         const blocks: Record<string, unknown>[] = [...pendingMedia]
         pushDigest(pendingRoutine, blocks)
-        appendReplyOrNote(blocks, tail.texts, pendingMedia.length > 0, needNoReplyNote)
+        const reply = tail.texts.join('\n\n').trim()
+        if (reply !== '') blocks.push({ type: 'text', text: reply })
+        else if (needNote) blocks.push({ type: 'text', text: formatNoReplyNote(turn.endedReasonLabel, locale) })
         tokens += estimateBlocksTokens(blocks)
         segmentSteps.push({
           leading: takeLeading(),
@@ -1276,65 +953,45 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
           tools: [],
           goalChangesAfter: [],
         })
-      } else if (leadingPending || segmentSteps.length === 0) {
-        segmentSteps.push({ leading: takeLeading(), tools: [], goalChangesAfter: [] })
       }
-
-      attachTrailingGoalChanges(segmentSteps, segment.trailingGoalChanges)
-      steps.push(...segmentSteps)
-      continue
     }
 
-    // level === 'outline'
-    const unreleasedMedia: Record<string, unknown>[] = []
-    for (const assistant of segment.assistants) {
-      droppedTools += assistant.tools.length
-      unreleasedMedia.push(...assistant.mediaBlocks.map(cloneJson))
-    }
-    const tail = trailingAssistantTail(segment.assistants)
-    const leading = takeLeading()
-    if (!isFinalSegment && tail.texts.length === 0 && unreleasedMedia.length === 0) {
-      if (leading.length > 0 || segment.trailingGoalChanges.length > 0) {
+    if (segmentSteps.length === 0) {
+      const leading = takeLeading()
+      if (isFinalSegment) {
+        const blocks: Record<string, unknown>[] = [{ type: 'text', text: formatNoReplyNote(turn.endedReasonLabel, locale) }]
+        tokens += estimateBlocksTokens(blocks)
+        steps.push({
+          leading,
+          assistant: { blocks, source: assistantSourceOf(segment.assistants.at(-1)?.source, level, true) },
+          tools: [],
+          goalChangesAfter: segment.trailingGoalChanges,
+        })
+      } else if (leading.length > 0 || segment.trailingGoalChanges.length > 0) {
         steps.push({ leading, tools: [], goalChangesAfter: segment.trailingGoalChanges })
       }
-      continue
+    } else {
+      if (segment.trailingGoalChanges.length > 0) {
+        const last = segmentSteps[segmentSteps.length - 1]!
+        segmentSteps[segmentSteps.length - 1] = { ...last, goalChangesAfter: [...last.goalChangesAfter, ...segment.trailingGoalChanges] }
+      }
+      steps.push(...segmentSteps)
     }
-    const blocks: Record<string, unknown>[] = [...unreleasedMedia]
-    appendReplyOrNote(blocks, tail.texts, unreleasedMedia.length > 0, isFinalSegment && unreleasedMedia.length === 0)
-    tokens += estimateBlocksTokens(blocks)
-    steps.push({
-      leading,
-      assistant: { blocks, source: assistantSourceOf(tail.source, level, true) },
-      tools: [],
-      goalChangesAfter: segment.trailingGoalChanges,
-    })
   }
 
-  return {
-    steps,
-    trailingGoalChanges: turn.trailingGoalChanges,
-    tokens,
-    keptTools,
-    foldedTools,
-    droppedTools,
-    keptProblems,
-    items,
-  }
+  return { steps, trailingGoalChanges: turn.trailingGoalChanges, tokens, keptTools, foldedTools, droppedTools, keptProblems }
 }
 
 function buildTierPreviewForTurn(
   turn: SettledTurn,
   level: DistillLevel,
-  latestPlanForTurn: readonly TodoEntry[] | undefined,
+  latestPlan: readonly TodoEntry[] | undefined,
   locale: string | undefined,
 ): DistillTierPreview {
   const planned = planTurnForTier(turn, level, locale)
   let tokens = planned.tokens
-  const items = [...planned.items]
-  if (latestPlanForTurn !== undefined && latestPlanForTurn.length > 0) {
-    const planText = latestPlanForTurn.map(entry => `${entry.status}: ${entry.content}`).join(' · ')
-    tokens += estimateTextTokens(planText) + 4
-    items.push({ role: 'todo', label: 'plan', text: singleLineExcerpt(planText, PREVIEW_TEXT_MAX_CHARS) })
+  if (latestPlan !== undefined && latestPlan.length > 0) {
+    tokens += estimateTextTokens(latestPlan.map(entry => `${entry.status}: ${entry.content}`).join(' · ')) + 4
   }
   return {
     tokens,
@@ -1342,13 +999,12 @@ function buildTierPreviewForTurn(
     foldedTools: planned.foldedTools,
     droppedTools: planned.droppedTools,
     keptProblems: planned.keptProblems,
-    items,
   }
 }
 
 /**
  * Compute per-turn, per-tier previews and monotonic token estimates for the
- * distillation preview modal.
+ * distillation preview stage.
  */
 export function analyzeSessionForDistill(
   events: readonly RawSessionEvent[],
@@ -1356,20 +1012,20 @@ export function analyzeSessionForDistill(
 ): DistillPreviewResponse {
   const analyzed = analyzeEvents(events, options.anchorMessageId)
   const fallbackTitle = options.fallbackTitle?.trim() || options.sessionId
-  const firstTurnPrompt = analyzed.turns[0]?.promptExcerpt
+  const firstPrompt = analyzed.turns[0]?.promptExcerpt
   const sourceTitle = analyzed.sourceTitle !== ''
     ? analyzed.sourceTitle
-    : singleLineExcerpt(firstTurnPrompt && firstTurnPrompt !== '(attachment)' ? firstTurnPrompt : fallbackTitle, 80)
+    : singleLineExcerpt(firstPrompt && firstPrompt !== '(attachment)' ? firstPrompt : fallbackTitle, 80)
 
   const turns: DistillTurnPreview[] = analyzed.turns.map(turn => {
-    const latestPlan = turn.stateSnapshot.todos
-    const outline = buildTierPreviewForTurn(turn, 'outline', latestPlan, options.locale)
-    const summary = buildTierPreviewForTurn(turn, 'summary', latestPlan, options.locale)
-    const detailed = buildTierPreviewForTurn(turn, 'detailed', latestPlan, options.locale)
+    const todos = turn.stateSnapshot.todos
+    const outline = buildTierPreviewForTurn(turn, 'outline', todos, options.locale)
+    const summary = buildTierPreviewForTurn(turn, 'summary', todos, options.locale)
+    const detailed = buildTierPreviewForTurn(turn, 'detailed', todos, options.locale)
     // Guarantee deterministic monotonicity even on tiny synthetic turns.
-    const clampedDetailedTokens = Math.min(turn.sourceTokens, detailed.tokens)
-    const clampedSummaryTokens = Math.min(clampedDetailedTokens, summary.tokens)
-    const clampedOutlineTokens = Math.min(clampedSummaryTokens, outline.tokens)
+    const detailedTokens = Math.min(turn.sourceTokens, detailed.tokens)
+    const summaryTokens = Math.min(detailedTokens, summary.tokens)
+    const outlineTokens = Math.min(summaryTokens, outline.tokens)
     return {
       turn: turn.turn,
       promptExcerpt: turn.promptExcerpt,
@@ -1380,9 +1036,9 @@ export function analyzeSessionForDistill(
       hasPlan: turn.hasPlan,
       sourceTokens: turn.sourceTokens,
       tiers: {
-        outline: { ...outline, tokens: clampedOutlineTokens },
-        summary: { ...summary, tokens: clampedSummaryTokens },
-        detailed: { ...detailed, tokens: clampedDetailedTokens },
+        outline: { ...outline, tokens: outlineTokens },
+        summary: { ...summary, tokens: summaryTokens },
+        detailed: { ...detailed, tokens: detailedTokens },
       },
     }
   })
@@ -1408,15 +1064,17 @@ export function buildDistilledSessionEvents(
   options: BuildDistilledOptions,
 ): BuildDistilledResult {
   const analyzed = analyzeEvents(events)
-  if (analyzed.turns.length === 0) {
-    throw new Error('Source session has no completed turns to distill')
-  }
+  if (analyzed.turns.length === 0) throw new Error('Source session has no completed turns to distill')
   const throughTurn = Math.min(Math.max(1, options.throughTurn), analyzed.turns.length)
   const selected = analyzed.turns.slice(0, throughTurn)
   const cutState = selected.at(-1)!.stateSnapshot
   const latestPlan = cutState.todos
 
   const tuples: DistilledEventTuple[] = []
+  const emit = (type: string, data: Record<string, unknown>, surface?: true): void => {
+    tuples.push(surface ? [type, cloneJson(data), { surfaceOp: 'append' }] : [type, cloneJson(data)])
+  }
+
   let sourceTokens = 0
   let distilledTokens = 0
   let keptTools = 0
@@ -1424,17 +1082,13 @@ export function buildDistilledSessionEvents(
   let droppedTools = 0
   let keptProblems = 0
 
-  for (const data of analyzed.preTurnGoalChanges) {
-    tuples.push(['goal/change', cloneJson(data)])
-  }
+  for (const data of analyzed.preTurnGoalChanges) emit('goal/change', data)
 
   for (let idx = 0; idx < selected.length; idx += 1) {
     const turn = selected[idx]!
     const turnNum = idx + 1
-    const isFirstTurn = turnNum === 1
     const isLastTurn = turnNum === selected.length
     const planned = planTurnForTier(turn, options.level, options.locale)
-
     sourceTokens += turn.sourceTokens
     distilledTokens += planned.tokens
     keptTools += planned.keptTools
@@ -1442,127 +1096,68 @@ export function buildDistilledSessionEvents(
     droppedTools += planned.droppedTools
     keptProblems += planned.keptProblems
 
-    tuples.push(['turn/start', { turn: turnNum }])
-
+    emit('turn/start', { turn: turnNum })
     for (let stepIdx = 0; stepIdx < planned.steps.length; stepIdx += 1) {
       const step = planned.steps[stepIdx]!
       const stepNum = stepIdx + 1
-      const isFirstStepOfSession = isFirstTurn && stepNum === 1
-      const isLastStepOfSession = isLastTurn && stepIdx === planned.steps.length - 1
+      emit('step/start', { turn: turnNum, step: stepNum })
 
-      tuples.push(['step/start', { turn: turnNum, step: stepNum }])
-
-      if (isFirstStepOfSession) {
+      if (turnNum === 1 && stepNum === 1) {
         // Reserve protectedHead at surface node 0 so future /compact works cleanly.
-        tuples.push(['system/message', {
+        emit('system/message', {
           turn: 1,
           step: 1,
           message: { id: randomUUID(), role: 'system', source: { kind: 'system-prompt' }, content: [] },
-        }, { surfaceOp: 'append' }])
-        tuples.push(['session/title', {
-          title: options.title,
-          messageSeqs: [],
-          source: { kind: 'user' },
-        }])
-        if (cutState.agentPresetSelected !== undefined) {
-          tuples.push(['agent-preset/selected', { agentPreset: cutState.agentPresetSelected.agentPreset }])
-        }
-        if (cutState.modelSelection !== undefined) {
-          tuples.push(['model/selection', cloneJson(cutState.modelSelection)])
-        }
-        if (cutState.workspaceRoot !== undefined) {
-          tuples.push(['workspace-root/change', cloneJson(cutState.workspaceRoot)])
-        }
-        if (cutState.planMode?.active === true) {
-          tuples.push(['plan/mode', { active: true }])
-        }
-        if (cutState.permissionPreset !== undefined) {
-          tuples.push(['permission/preset', { preset: cutState.permissionPreset.preset }])
-        }
-        if (cutState.sandboxMode !== undefined) {
-          tuples.push(['sandbox/mode', { mode: cutState.sandboxMode.mode }])
-        }
-        if (cutState.approvalPolicy !== undefined) {
-          tuples.push(['approval/policy', { policy: cutState.approvalPolicy.policy }])
+        }, true)
+        emit('session/title', { title: options.title, messageSeqs: [], source: { kind: 'user' } })
+        for (const type of STATE_EVENT_ORDER) {
+          const payload = cutState.events.get(type)
+          if (payload !== undefined) emit(type, payload)
         }
       }
 
       for (const item of step.leading) {
-        if (item.kind === 'goal-change') {
-          tuples.push(['goal/change', cloneJson(item.data)])
-        } else {
-          tuples.push(['user/message', {
-            id: randomUUID(),
-            role: 'user',
-            source: cloneJson(item.input.source),
-            content: item.input.content.map(cloneJson),
-          }, { surfaceOp: 'append' }])
+        if (item.kind === 'goal-change') emit('goal/change', item.data)
+        else {
+          emit('user/message', { id: randomUUID(), role: 'user', source: item.input.source, content: item.input.content }, true)
         }
       }
-
       if (step.assistant !== undefined) {
-        tuples.push(['assistant/message', {
+        emit('assistant/message', {
           turn: turnNum,
           step: stepNum,
           stream: [],
-          message: {
-            id: randomUUID(),
-            role: 'assistant',
-            source: cloneJson(step.assistant.source),
-            content: step.assistant.blocks.map(cloneJson),
-          },
-        }, { surfaceOp: 'append' }])
+          message: { id: randomUUID(), role: 'assistant', source: step.assistant.source, content: step.assistant.blocks },
+        }, true)
       }
-
       for (const tool of step.tools) {
-        tuples.push(['tool/call', {
+        emit('tool/call', { turn: turnNum, step: stepNum, callId: tool.callId, name: tool.name, arguments: tool.arguments })
+        emit('tool/result', {
           turn: turnNum,
           step: stepNum,
-          callId: tool.callId,
-          name: tool.name,
-          arguments: tool.arguments,
-        }])
-        tuples.push(['tool/result', {
-          turn: turnNum,
-          step: stepNum,
-          ...(tool.meta === undefined ? {} : { meta: cloneJson(tool.meta) }),
-          ...(tool.error === undefined ? {} : { error: cloneJson(tool.error) }),
+          ...(tool.meta === undefined ? {} : { meta: tool.meta }),
+          ...(tool.error === undefined ? {} : { error: tool.error }),
           message: {
             id: randomUUID(),
             role: 'tool',
             source: { kind: 'tool', callId: tool.callId },
             toolCallId: tool.callId,
             isError: tool.isError,
-            content: tool.blocks.map(cloneJson),
+            content: tool.blocks,
           },
-        }, { surfaceOp: 'append' }])
+        }, true)
         if (tool.presentedFiles !== undefined) {
-          tuples.push(['deliverables/presented', {
-            turn: turnNum,
-            callId: tool.callId,
-            files: tool.presentedFiles.map(cloneJson),
-          }])
+          emit('deliverables/presented', { turn: turnNum, callId: tool.callId, files: tool.presentedFiles })
         }
       }
-
-      if (isLastStepOfSession && latestPlan !== undefined && latestPlan.length > 0) {
-        tuples.push(['todo/write', {
-          todos: latestPlan.map(item => ({ content: item.content, status: item.status })),
-        }])
+      if (isLastTurn && stepIdx === planned.steps.length - 1 && latestPlan !== undefined && latestPlan.length > 0) {
+        emit('todo/write', { todos: latestPlan.map(item => ({ content: item.content, status: item.status })) })
       }
-
-      for (const data of step.goalChangesAfter) {
-        tuples.push(['goal/change', cloneJson(data)])
-      }
-
-      tuples.push(['step/end', { turn: turnNum, step: stepNum }])
+      for (const data of step.goalChangesAfter) emit('goal/change', data)
+      emit('step/end', { turn: turnNum, step: stepNum })
     }
-
-    for (const data of planned.trailingGoalChanges) {
-      tuples.push(['goal/change', cloneJson(data)])
-    }
-
-    tuples.push(['turn/end', { turn: turnNum, reason: cloneJson(turn.endedReason) }])
+    for (const data of planned.trailingGoalChanges) emit('goal/change', data)
+    emit('turn/end', { turn: turnNum, reason: turn.endedReason })
   }
 
   return {

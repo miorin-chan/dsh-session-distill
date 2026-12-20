@@ -713,3 +713,73 @@ test('session state events, chronological goal/change chain, todo clearing, and 
   assert.equal(atTurn2.tuples.some(([t]) => t === 'plan/mode'), false, 'cleared plan/mode must not be emitted')
   assert.equal(atTurn2.tuples.some(([t]) => t === 'todo/write'), false, 'cleared todos must not resurrect earlier list')
 })
+
+test('boundary cloning isolates inputs, legacy cwd lifts cleanly, and failing-tool turns without reply stay V4-valid', () => {
+  let seq = 0
+  const next = (e: Omit<RawSessionEvent, 'seq'>): RawSessionEvent => ({ ...e, seq: seq++ })
+  const events: RawSessionEvent[] = [
+    next({ type: 'working-directory/change', data: { cwd: '/legacy/root' } }),
+    next({ type: 'turn/start', data: { turn: 1 } }),
+    next({ type: 'step/start', data: { turn: 1, step: 1 } }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u1', role: 'user', source: { kind: 'user', meta: { nested: 'original' } }, content: [{ type: 'text', text: 'Run failing command' }] },
+    }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 1,
+        message: {
+          id: 'a1', role: 'assistant',
+          source: { kind: 'model', provider: 'p', model: 'm' },
+          content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"command":"exit 2"}' }],
+        },
+      },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: '{"command":"exit 2"}' } }),
+    next({
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 1, step: 1, message: { id: 'tr1', role: 'tool', source: { kind: 'tool', callId: 'c1' }, toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'failed\n[exit code: 2]' }] } },
+    }),
+    next({ type: 'step/end', data: { turn: 1, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 1, reason: { kind: 'error', detail: 'boom' } } }),
+
+    next({ type: 'workspace-root/change', data: { cwd: '/explicit/root', host: { kind: 'local' } } }),
+    next({ type: 'working-directory/change', data: { cwd: '/stale/legacy' } }),
+    next({ type: 'turn/start', data: { turn: 2 } }),
+    next({ type: 'step/start', data: { turn: 2, step: 1 } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Retry' }] } }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 2, step: 1, message: { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'Fixed.' }] } } }),
+    next({ type: 'step/end', data: { turn: 2, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }),
+  ]
+
+  const inputSnapshot = JSON.stringify(events)
+
+  // Turn 1: legacy cwd lifted to workspace-root/change; failing tool without trailing text stays V4-valid across all tiers.
+  const preview = analyzeSessionForDistill(events, { sessionId: 's', cwd: '/fallback' })
+  const t1 = preview.turns[0]!
+  assert.ok(t1.tiers.outline.tokens <= t1.tiers.summary.tokens)
+  assert.ok(t1.tiers.summary.tokens <= t1.tiers.detailed.tokens)
+  assert.ok(t1.tiers.detailed.tokens <= t1.sourceTokens)
+
+  for (const level of ['outline', 'summary', 'detailed'] as const) {
+    const built = buildDistilledSessionEvents(events, { level, throughTurn: 1, title: `NoReply ${level}` })
+    assertV4Tuples(built.tuples)
+    assert.ok(built.tuples.some(([t, d]) => t === 'workspace-root/change' && d.cwd === '/legacy/root'))
+    // Mutating returned tuples must never mutate caller-owned source events.
+    const userMsg = built.tuples.find(([t]) => t === 'user/message')![1]
+    ;((userMsg.source as { meta: { nested: string } }).meta).nested = 'MUTATED'
+    const ws = built.tuples.find(([t]) => t === 'workspace-root/change')![1]
+    ws.cwd = '/mutated'
+  }
+  assert.equal(JSON.stringify(events), inputSnapshot, 'mutating emitted tuples must not mutate input events')
+
+  // Turn 2: explicit workspace-root/change wins and later legacy working-directory/change does not override it.
+  const cut2 = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 2, title: 'Explicit Root' })
+  assertV4Tuples(cut2.tuples)
+  assert.deepEqual(
+    cut2.tuples.find(([t]) => t === 'workspace-root/change')?.[1],
+    { cwd: '/explicit/root', host: { kind: 'local' } },
+  )
+})

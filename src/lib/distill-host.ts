@@ -20,6 +20,8 @@ import type { SessionObservation, SessionObservationOptions } from '@deepseek-ai
 import {
   analyzeSessionForDistill,
   buildDistilledSessionEvents,
+  type BuildDistilledOptions,
+  type BuildDistilledResult,
   type DistilledEventTuple,
   type RawSessionEvent,
 } from './distill-engine.js'
@@ -34,6 +36,7 @@ import {
   parsePreviewSessionRequest,
   type DistillCreateResponse,
   type DistillPreviewSessionResponse,
+  type ValidationResult,
 } from './distill-protocol.js'
 
 export { DISTILL_CREATE_PATH, DISTILL_PREVIEW_PATH, DISTILL_PREVIEW_SESSION_PATH }
@@ -107,6 +110,15 @@ interface EphemeralPreviewHeader {
   readonly agentPreset?: string
 }
 
+interface SourceSessionSnapshot {
+  readonly cwd: string
+  readonly agentPreset?: string
+  readonly events: readonly RawSessionEvent[]
+}
+
+const jsonResponse = (body: unknown, status = 200): Response =>
+  Response.json(body, { status, headers: NO_STORE })
+
 function deepFreeze<T>(value: T): T {
   if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value
   Object.freeze(value)
@@ -149,11 +161,13 @@ function createMemorySessionData(
   const rejectFork = (): Promise<never> =>
     Promise.reject(new Error(`session "${header.id}" in-memory preview data does not implement fork`))
 
-  const view = {
+  const view: Record<string, unknown> = {
     get header() { return header },
     get inheritedEventCount() { return 0 },
     get seq() { return events.length },
     get isEmpty() { return events.length === 0 },
+  }
+  const sharedMethods = {
     eventAt(seq: number) { return events[seq] },
     snapshotEvents: slice,
     readEvents: (fromSeq?: number, toSeqExclusive?: number) => Promise.resolve(slice(fromSeq, toSeqExclusive)),
@@ -161,6 +175,7 @@ function createMemorySessionData(
     getStates(keys?: unknown) { return sessionDataService.getStates?.(view, keys) },
     fork: rejectFork,
   }
+  Object.assign(view, sharedMethods)
 
   const data = {
     header,
@@ -168,28 +183,21 @@ function createMemorySessionData(
     writable: true,
     get seq() { return events.length },
     get isEmpty() { return events.length === 0 },
-    eventAt(seq: number) { return events[seq] },
-    snapshotEvents: slice,
-    readEvents: (fromSeq?: number, toSeqExclusive?: number) => Promise.resolve(slice(fromSeq, toSeqExclusive)),
+    ...sharedMethods,
     readonlyView() { return view },
-    getState(key: string) { return sessionDataService.getState?.(view, key) },
-    getStates(keys?: unknown) { return sessionDataService.getStates?.(view, keys) },
     append(batch: readonly unknown[]) {
-      for (const event of batch) events.push(event)
+      events.push(...batch)
       eventsSnapshot = undefined
     },
     flush() { return Promise.resolve() },
     close() { return Promise.resolve() },
-    fork: rejectFork,
   }
   return data
 }
 
 interface ActivePreviewEntry {
   readonly sessionId: string
-  readonly sourceSessionId: string
   readonly detach: () => void
-  readonly createdAt: number
 }
 
 function createPreviewSessionPool(deps: DistillHostDeps) {
@@ -221,9 +229,7 @@ function createPreviewSessionPool(deps: DistillHostDeps) {
     }
     for (let slot = PRIMARY_POOL_SLOTS + 1; slot <= MAX_POOL_SLOT; slot += 1) {
       const id = formatDistillPreviewSessionId(slot)
-      if (!active.has(id) && deps.sessions.get?.(id) === undefined) {
-        return id
-      }
+      if (!active.has(id) && deps.sessions.get?.(id) === undefined) return id
     }
     throw new Error('No free distill preview session slot available')
   }
@@ -260,19 +266,16 @@ function createPreviewSessionPool(deps: DistillHostDeps) {
       detach()
       throw error
     }
-    active.set(id, {
-      sessionId: id,
-      sourceSessionId: input.sourceSessionId,
-      detach,
-      createdAt,
-    })
+    active.set(id, { sessionId: id, detach })
     return id
   }
 
-  const isPreviewSession = (sessionId: string): boolean =>
-    active.has(sessionId) || isDistillPreviewSessionId(sessionId)
-
-  return { mount, release, releaseAll, isPreviewSession }
+  return {
+    mount,
+    release,
+    releaseAll,
+    isPreviewSession: (sessionId: string): boolean => active.has(sessionId) || isDistillPreviewSessionId(sessionId),
+  }
 }
 
 function errorCodeOf(error: unknown): string | undefined {
@@ -294,10 +297,8 @@ function findWorkspace(
     if (byId !== undefined) return byId
   }
   const list = registry.list?.() ?? []
-  const byMembership = list.find(item => item.sessionIds?.includes(sessionId))
-  if (byMembership !== undefined) return byMembership
-  if (cwd !== undefined) return list.find(item => item.path === cwd)
-  return undefined
+  return list.find(item => item.sessionIds?.includes(sessionId))
+    ?? (cwd !== undefined ? list.find(item => item.path === cwd) : undefined)
 }
 
 function presetOfObservation(observation: SessionObservation): string | undefined {
@@ -306,10 +307,37 @@ function presetOfObservation(observation: SessionObservation): string | undefine
     return values.agentPreset.trim()
   }
   const header = observation.header as { readonly agentPreset?: unknown }
-  if (typeof header.agentPreset === 'string' && header.agentPreset.trim() !== '') {
-    return header.agentPreset.trim()
+  return typeof header.agentPreset === 'string' && header.agentPreset.trim() !== ''
+    ? header.agentPreset.trim()
+    : undefined
+}
+
+async function parseJsonRequest<T>(
+  request: Request,
+  validate: (raw: unknown) => ValidationResult<T>,
+): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly response: Response }> {
+  let body: unknown
+  try {
+    body = await request.json()
+  } catch {
+    return { ok: false, response: jsonResponse({ error: 'invalid-json' }, 400) }
   }
-  return undefined
+  const parsed = validate(body)
+  return parsed.ok
+    ? { ok: true, value: parsed.value }
+    : { ok: false, response: jsonResponse({ error: parsed.error }, 400) }
+}
+
+function buildRequiredDistilled(
+  source: SourceSessionSnapshot,
+  options: BuildDistilledOptions,
+): { readonly ok: true; readonly built: BuildDistilledResult } | { readonly ok: false; readonly response: Response } {
+  if (source.cwd === '') return { ok: false, response: jsonResponse({ error: 'missing-cwd' }, 409) }
+  try {
+    return { ok: true, built: buildDistilledSessionEvents(source.events, options) }
+  } catch {
+    return { ok: false, response: jsonResponse({ error: 'no-completed-turns' }, 409) }
+  }
 }
 
 /** Build Host route handlers for read-only preview, ephemeral preview pool, and distilled session creation. */
@@ -317,196 +345,132 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
   const pool = createPreviewSessionPool(deps)
   deps.signal.addEventListener('abort', pool.releaseAll, { once: true })
 
-  async function observe(sessionId: SessionId, signal: AbortSignal): Promise<SessionObservation> {
-    return deps.sessionQuery.observeSession(sessionId, { signal, projectionMode: 'all' })
-  }
-
-  async function handlePreview(request: Request): Promise<Response> {
-    const url = new URL(request.url)
-    const parsed = parsePreviewParams(url)
-    if (!parsed.ok) {
-      return Response.json({ error: parsed.error }, { status: 400, headers: NO_STORE })
-    }
+  async function withSourceSession(
+    request: Request,
+    sessionId: string,
+    fallbackError: 'preview-unavailable' | 'create-failed',
+    fn: (source: SourceSessionSnapshot) => Promise<Response> | Response,
+  ): Promise<Response> {
     const signal = AbortSignal.any([request.signal, deps.signal])
     try {
-      const observation = await observe(parsed.value.sessionId as SessionId, signal)
+      const observation = await deps.sessionQuery.observeSession(sessionId as SessionId, {
+        signal,
+        projectionMode: 'all',
+      })
+      let source: SourceSessionSnapshot
       try {
         if (observation.header.origin === 'subagent') {
-          return Response.json({ error: 'subagent-unsupported' }, { status: 403, headers: NO_STORE })
+          return jsonResponse({ error: 'subagent-unsupported' }, 403)
         }
-        const cwd = observation.header.cwd ?? ''
-        const workspace = findWorkspace(deps.workspaceRegistry, parsed.value.sessionId, cwd)
         const agentPreset = presetOfObservation(observation)
-        const events = observation.events as unknown as readonly RawSessionEvent[]
-        const preview = analyzeSessionForDistill(events, {
-          sessionId: parsed.value.sessionId,
-          cwd,
-          ...(workspace?.id === undefined ? {} : { workspaceId: workspace.id }),
+        source = {
+          cwd: observation.header.cwd ?? '',
           ...(agentPreset === undefined ? {} : { agentPreset }),
-          ...(parsed.value.anchorMessageId === undefined ? {} : { anchorMessageId: parsed.value.anchorMessageId }),
-          ...(parsed.value.locale === undefined ? {} : { locale: parsed.value.locale }),
-        })
-        if (preview.totalTurns > 0 && cwd !== '') {
-          const previewLevel = parsed.value.level ?? 'summary'
-          const previewThroughTurn = Math.min(
-            Math.max(1, parsed.value.throughTurn ?? preview.defaultThroughTurn),
-            preview.totalTurns,
-          )
-          const built = buildDistilledSessionEvents(events, {
-            level: previewLevel,
-            throughTurn: previewThroughTurn,
-            title: preview.sourceTitle,
-            ...(parsed.value.locale === undefined ? {} : { locale: parsed.value.locale }),
-          })
-          const previewSessionId = pool.mount({
-            sourceSessionId: parsed.value.sessionId,
-            cwd,
-            ...(agentPreset === undefined ? {} : { agentPreset }),
-            tuples: built.tuples,
-          })
-          return Response.json(
-            { ...preview, previewSessionId, previewLevel, previewThroughTurn },
-            { status: 200, headers: NO_STORE },
-          )
+          events: observation.events as unknown as readonly RawSessionEvent[],
         }
-        return Response.json(preview, { status: 200, headers: NO_STORE })
       } finally {
         observation[Symbol.dispose]()
       }
+      return await fn(source)
     } catch (error: unknown) {
       if (signal.aborted) return new Response(null, { status: 503, headers: NO_STORE })
       if (errorCodeOf(error) === 'SESSION_QUERY_SESSION_NOT_FOUND') {
-        return Response.json({ error: 'session-not-found' }, { status: 404, headers: NO_STORE })
+        return jsonResponse({ error: 'session-not-found' }, 404)
       }
-      return Response.json(
-        { error: 'preview-unavailable', detail: error instanceof Error ? error.message : String(error) },
-        { status: 500, headers: NO_STORE },
+      return jsonResponse(
+        { error: fallbackError, detail: error instanceof Error ? error.message : String(error) },
+        500,
       )
     }
   }
 
+  async function handlePreview(request: Request): Promise<Response> {
+    const parsed = parsePreviewParams(new URL(request.url))
+    if (!parsed.ok) return jsonResponse({ error: parsed.error }, 400)
+    const input = parsed.value
+    return withSourceSession(request, input.sessionId, 'preview-unavailable', source => {
+      const workspace = findWorkspace(deps.workspaceRegistry, input.sessionId, source.cwd)
+      const preview = analyzeSessionForDistill(source.events, {
+        sessionId: input.sessionId,
+        cwd: source.cwd,
+        ...(workspace?.id === undefined ? {} : { workspaceId: workspace.id }),
+        ...(source.agentPreset === undefined ? {} : { agentPreset: source.agentPreset }),
+        ...(input.anchorMessageId === undefined ? {} : { anchorMessageId: input.anchorMessageId }),
+        ...(input.locale === undefined ? {} : { locale: input.locale }),
+      })
+      if (preview.totalTurns === 0 || source.cwd === '') return jsonResponse(preview)
+      const previewLevel = input.level ?? 'summary'
+      const previewThroughTurn = Math.min(
+        Math.max(1, input.throughTurn ?? preview.defaultThroughTurn),
+        preview.totalTurns,
+      )
+      const built = buildDistilledSessionEvents(source.events, {
+        level: previewLevel,
+        throughTurn: previewThroughTurn,
+        title: preview.sourceTitle,
+        ...(input.locale === undefined ? {} : { locale: input.locale }),
+      })
+      const previewSessionId = pool.mount({
+        sourceSessionId: input.sessionId,
+        cwd: source.cwd,
+        ...(source.agentPreset === undefined ? {} : { agentPreset: source.agentPreset }),
+        tuples: built.tuples,
+      })
+      return jsonResponse({ ...preview, previewSessionId, previewLevel, previewThroughTurn })
+    })
+  }
+
   async function handlePreviewSession(request: Request): Promise<Response> {
-    let body: unknown
-    try {
-      body = await request.json()
-    } catch {
-      return Response.json({ error: 'invalid-json' }, { status: 400, headers: NO_STORE })
-    }
-    const parsed = parsePreviewSessionRequest(body)
-    if (!parsed.ok) {
-      return Response.json({ error: parsed.error }, { status: 400, headers: NO_STORE })
-    }
+    const parsed = await parseJsonRequest(request, parsePreviewSessionRequest)
+    if (!parsed.ok) return parsed.response
     const input = parsed.value
     if (input.action === 'release') {
       pool.release(input.previewSessionId)
       const response: DistillPreviewSessionResponse = { ok: true }
-      return Response.json(response, { status: 200, headers: NO_STORE })
+      return jsonResponse(response)
     }
-    const signal = AbortSignal.any([request.signal, deps.signal])
-    try {
-      const observation = await observe(input.sessionId as SessionId, signal)
-      let cwd: string
-      let agentPreset: string | undefined
-      let previewTitle: string
-      let built: ReturnType<typeof buildDistilledSessionEvents>
-      try {
-        if (observation.header.origin === 'subagent') {
-          return Response.json({ error: 'subagent-unsupported' }, { status: 403, headers: NO_STORE })
-        }
-        cwd = observation.header.cwd ?? ''
-        if (cwd === '') {
-          return Response.json({ error: 'missing-cwd' }, { status: 409, headers: NO_STORE })
-        }
-        agentPreset = presetOfObservation(observation)
-        const events = observation.events as unknown as readonly RawSessionEvent[]
-        previewTitle = input.title ?? input.sessionId
-        try {
-          built = buildDistilledSessionEvents(events, {
-            level: input.level,
-            throughTurn: input.throughTurn,
-            title: previewTitle,
-            ...(input.locale === undefined ? {} : { locale: input.locale }),
-          })
-        } catch {
-          return Response.json({ error: 'no-completed-turns' }, { status: 409, headers: NO_STORE })
-        }
-      } finally {
-        observation[Symbol.dispose]()
-      }
+    return withSourceSession(request, input.sessionId, 'preview-unavailable', source => {
+      const distilled = buildRequiredDistilled(source, {
+        level: input.level,
+        throughTurn: input.throughTurn,
+        title: input.title ?? input.sessionId,
+        ...(input.locale === undefined ? {} : { locale: input.locale }),
+      })
+      if (!distilled.ok) return distilled.response
       const previewSessionId = pool.mount({
         sourceSessionId: input.sessionId,
-        cwd,
-        ...(agentPreset === undefined ? {} : { agentPreset }),
-        tuples: built.tuples,
+        cwd: source.cwd,
+        ...(source.agentPreset === undefined ? {} : { agentPreset: source.agentPreset }),
+        tuples: distilled.built.tuples,
       })
       if (input.previousPreviewSessionId !== undefined && input.previousPreviewSessionId !== previewSessionId) {
         pool.release(input.previousPreviewSessionId)
       }
       const response: DistillPreviewSessionResponse = { ok: true, previewSessionId }
-      return Response.json(response, { status: 200, headers: NO_STORE })
-    } catch (error: unknown) {
-      if (signal.aborted) return new Response(null, { status: 503, headers: NO_STORE })
-      if (errorCodeOf(error) === 'SESSION_QUERY_SESSION_NOT_FOUND') {
-        return Response.json({ error: 'session-not-found' }, { status: 404, headers: NO_STORE })
-      }
-      return Response.json(
-        { error: 'preview-unavailable', detail: error instanceof Error ? error.message : String(error) },
-        { status: 500, headers: NO_STORE },
-      )
-    }
+      return jsonResponse(response)
+    })
   }
 
   async function handleCreate(request: Request): Promise<Response> {
-    let body: unknown
-    try {
-      body = await request.json()
-    } catch {
-      return Response.json({ error: 'invalid-json' }, { status: 400, headers: NO_STORE })
-    }
-    const parsed = parseCreateRequest(body)
-    if (!parsed.ok) {
-      return Response.json({ error: parsed.error }, { status: 400, headers: NO_STORE })
-    }
+    const parsed = await parseJsonRequest(request, parseCreateRequest)
+    if (!parsed.ok) return parsed.response
     const input = parsed.value
-    const signal = AbortSignal.any([request.signal, deps.signal])
-    try {
-      const observation = await observe(input.sessionId as SessionId, signal)
-      let cwd: string
-      let agentPreset: string | undefined
-      let workspace: WorkspaceLike | undefined
-      let built: ReturnType<typeof buildDistilledSessionEvents>
-      try {
-        if (observation.header.origin === 'subagent') {
-          return Response.json({ error: 'subagent-unsupported' }, { status: 403, headers: NO_STORE })
-        }
-        cwd = observation.header.cwd ?? ''
-        if (cwd === '') {
-          return Response.json({ error: 'missing-cwd' }, { status: 409, headers: NO_STORE })
-        }
-        agentPreset = presetOfObservation(observation)
-        workspace = findWorkspace(deps.workspaceRegistry, input.sessionId, cwd, input.workspaceId)
-        const events = observation.events as unknown as readonly RawSessionEvent[]
-        try {
-          built = buildDistilledSessionEvents(events, {
-            level: input.level,
-            throughTurn: input.throughTurn,
-            title: input.title,
-            ...(input.locale === undefined ? {} : { locale: input.locale }),
-          })
-        } catch {
-          return Response.json({ error: 'no-completed-turns' }, { status: 409, headers: NO_STORE })
-        }
-      } finally {
-        observation[Symbol.dispose]()
-      }
-
+    return withSourceSession(request, input.sessionId, 'create-failed', async source => {
+      const distilled = buildRequiredDistilled(source, {
+        level: input.level,
+        throughTurn: input.throughTurn,
+        title: input.title,
+        ...(input.locale === undefined ? {} : { locale: input.locale }),
+      })
+      if (!distilled.ok) return distilled.response
+      const workspace = findWorkspace(deps.workspaceRegistry, input.sessionId, source.cwd, input.workspaceId)
       const newSessionId = `session-${randomUUID()}`
-      const meta: { readonly cwd: string; readonly agentPreset?: string } = {
-        cwd,
-        ...(agentPreset === undefined ? {} : { agentPreset }),
+      const meta = {
+        cwd: source.cwd,
+        ...(source.agentPreset === undefined ? {} : { agentPreset: source.agentPreset }),
       }
       const data = await deps.sessionData.create(newSessionId, meta, {
-        seed: buildSeedEvents(built.tuples, Date.now()),
+        seed: buildSeedEvents(distilled.built.tuples, Date.now()),
       })
       try {
         deps.sessions.prepare(data, { mode: 'create' })
@@ -517,9 +481,7 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
       }
       await data.close()
 
-      if (workspace !== undefined) {
-        await workspace.attachSession(newSessionId)
-      }
+      if (workspace !== undefined) await workspace.attachSession(newSessionId)
       if (typeof deps.sessionController?.resolveAgent === 'function') {
         await deps.sessionController.resolveAgent(newSessionId)
       }
@@ -532,23 +494,14 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
         level: input.level,
         throughTurn: input.throughTurn,
         title: input.title,
-        sourceTokens: built.sourceTokens,
-        distilledTokens: built.distilledTokens,
-        keptTools: built.keptTools,
-        foldedTools: built.foldedTools,
-        droppedTools: built.droppedTools,
+        sourceTokens: distilled.built.sourceTokens,
+        distilledTokens: distilled.built.distilledTokens,
+        keptTools: distilled.built.keptTools,
+        foldedTools: distilled.built.foldedTools,
+        droppedTools: distilled.built.droppedTools,
       }
-      return Response.json(response, { status: 201, headers: NO_STORE })
-    } catch (error: unknown) {
-      if (signal.aborted) return new Response(null, { status: 503, headers: NO_STORE })
-      if (errorCodeOf(error) === 'SESSION_QUERY_SESSION_NOT_FOUND') {
-        return Response.json({ error: 'session-not-found' }, { status: 404, headers: NO_STORE })
-      }
-      return Response.json(
-        { error: 'create-failed', detail: error instanceof Error ? error.message : String(error) },
-        { status: 500, headers: NO_STORE },
-      )
-    }
+      return jsonResponse(response, 201)
+    })
   }
 
   return {
