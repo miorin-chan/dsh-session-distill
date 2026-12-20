@@ -390,6 +390,7 @@ test('preview, preview-session, and create reject invalid params, preview source
 
   assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}`))).status, 400)
   assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-empty&level=bogus`))).status, 400)
+  assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-empty&historyMode=bogus`))).status, 400)
   assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-empty&throughTurn=0`))).status, 400)
   assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=${previewId}`))).status, 400)
   assert.equal((await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=missing`))).status, 404)
@@ -420,6 +421,9 @@ test('preview, preview-session, and create reject invalid params, preview source
     method: 'POST', body: JSON.stringify({ action: 'update', sessionId: 'missing', level: 'summary', throughTurn: 1 }),
   }))).status, 404)
   assert.equal((await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST', body: JSON.stringify({ action: 'update', sessionId: 'session-empty', level: 'summary', throughTurn: 1, historyMode: 'invalid' }),
+  }))).status, 400)
+  assert.equal((await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
     method: 'POST', body: JSON.stringify({ action: 'update', sessionId: 'session-empty', level: 'summary', throughTurn: 1 }),
   }))).status, 409)
 
@@ -433,10 +437,87 @@ test('preview, preview-session, and create reject invalid params, preview source
     method: 'POST', body: JSON.stringify({ sessionId: 'session-empty', level: 'invalid', throughTurn: 1, title: 'x' }),
   }))).status, 400)
   assert.equal((await handleCreate(new Request(`http://localhost${DISTILL_CREATE_PATH}`, {
+    method: 'POST', body: JSON.stringify({ sessionId: 'session-empty', level: 'summary', throughTurn: 1, historyMode: 'invalid', title: 'x' }),
+  }))).status, 400)
+  assert.equal((await handleCreate(new Request(`http://localhost${DISTILL_CREATE_PATH}`, {
     method: 'POST', body: JSON.stringify({ sessionId: 'session-sub', level: 'summary', throughTurn: 1, title: 'x' }),
   }))).status, 403)
   assert.equal((await handleCreate(new Request(`http://localhost${DISTILL_CREATE_PATH}`, {
     method: 'POST', body: JSON.stringify({ sessionId: 'session-empty', level: 'summary', throughTurn: 1, title: 'x' }),
   }))).status, 409)
   assert.equal(created.length, 0)
+})
+
+test('preview, preview-session, and create propagate historyMode across transcript and compacted modes', async () => {
+  const compactedEvents = [
+    ...makeSourceEvents(),
+    { type: 'turn/start', seq: 8, data: { turn: 2 } },
+    { type: 'step/start', seq: 9, data: { turn: 2, step: 1 } },
+    {
+      type: 'user/message', seq: 10, surfaceOp: { op: 'replace', startSeq: 4, endSeq: 5 }, sourceEventSeqs: [4, 5],
+      data: { id: 'cmp-1', role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'HOST_COMPACT_SUMMARY' }] },
+    },
+    {
+      type: 'user/message', seq: 11, surfaceOp: 'append',
+      data: { id: 'u2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Second question' }] },
+    },
+    {
+      type: 'assistant/message', seq: 12, surfaceOp: 'append',
+      data: { turn: 2, step: 1, message: { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'mock', model: 'm' }, content: [{ type: 'text', text: 'Second answer' }] } },
+    },
+    { type: 'step/end', seq: 13, data: { turn: 2, step: 1 } },
+    { type: 'turn/end', seq: 14, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+  const store = new Map([
+    ['session-ok', { header: { id: 'session-ok', cwd: '/repo', origin: 'user' }, events: compactedEvents }],
+  ])
+  const { deps, created, previews } = makeFakeDeps(store)
+  const { handlePreview, handlePreviewSession, handleCreate, disposePreviews } = createDistillHostHandlers(deps)
+
+  // Default preview uses transcript mode (2 turns, First question preserved).
+  const resDefault = await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-ok&level=summary`))
+  assert.equal(resDefault.status, 200)
+  const pDefault = await resDefault.json() as { hasCompaction: boolean; historyMode: string; totalTurns: number; previewSessionId: string }
+  assert.equal(pDefault.hasCompaction, true)
+  assert.equal(pDefault.historyMode, 'transcript')
+  assert.equal(pDefault.totalTurns, 2)
+  assert.ok(JSON.stringify(previews.get(pDefault.previewSessionId)!.events).includes('First question'))
+
+  // Opt-in compacted preview uses compacted mode (1 turn, HOST_COMPACT_SUMMARY preserved).
+  const resCompacted = await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-ok&level=summary&historyMode=compacted`))
+  assert.equal(resCompacted.status, 200)
+  const pCompacted = await resCompacted.json() as { hasCompaction: boolean; historyMode: string; totalTurns: number; previewSessionId: string }
+  assert.equal(pCompacted.hasCompaction, true)
+  assert.equal(pCompacted.historyMode, 'compacted')
+  assert.equal(pCompacted.totalTurns, 1)
+  assert.ok(JSON.stringify(previews.get(pCompacted.previewSessionId)!.events).includes('HOST_COMPACT_SUMMARY'))
+
+  // preview-session update and create honor historyMode: 'compacted'.
+  const updateRes = await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'update', sessionId: 'session-ok', level: 'outline', throughTurn: 1, historyMode: 'compacted' }),
+  }))
+  assert.equal(updateRes.status, 200)
+  const updated = await updateRes.json() as { previewSessionId: string }
+  assert.ok(JSON.stringify(previews.get(updated.previewSessionId)!.events).includes('HOST_COMPACT_SUMMARY'))
+
+  const createRes = await handleCreate(new Request(`http://localhost${DISTILL_CREATE_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: 'session-ok',
+      level: 'summary',
+      throughTurn: 1,
+      historyMode: 'compacted',
+      title: 'Compacted Distill',
+      previewSessionId: updated.previewSessionId,
+    }),
+  }))
+  assert.equal(createRes.status, 201)
+  assert.equal(created.length, 1)
+  assert.ok(JSON.stringify(created[0]!.seed).includes('HOST_COMPACT_SUMMARY'))
+  assert.equal(JSON.stringify(created[0]!.seed).includes('First question'), false)
+  assertValidSeedLog(created[0]!.id, buildSessionHeader(SessionId(created[0]!.id), created[0]!.meta), created[0]!.seed)
+  disposePreviews()
 })

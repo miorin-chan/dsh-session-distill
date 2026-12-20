@@ -34,6 +34,7 @@ async function loadClientModule() {
     if (id === '@deepseek-ai/dsh-client-ui-primitives') {
       return {
         Button: () => null,
+        Checkbox: () => null,
         IconChevronDownOutlineRegular: () => null,
         IconChevronLeftOutlineRegular: () => null,
         IconWarningOutlineRegular: () => null,

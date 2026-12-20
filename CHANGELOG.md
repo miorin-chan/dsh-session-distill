@@ -14,3 +14,11 @@
   preserved `user/message` `source` semantics under Plan A tiering, chronological single-assistant-per-step ordering,
   multimodal blocks with `image/offload` replay, matching `deliverables/presented`, durable session state
   and `goal/change` continuation, and workspace attachment) while leaving the source session untouched.
+- Preserves interactive user questions and plan reviews (`ask_user_question`, `request_user_input`,
+  `exit_plan_mode`, both native and PTC `tool/ptc-dispatch*`), remapped late `user-question-reply` call IDs,
+  and `action-cards/decision` records across all three tiers without truncating Q&A JSON or plan Markdown.
+- Defaults compacted sessions to full append-origin transcript distillation (`historyMode: 'transcript'`)
+  with an opt-in native checkbox (`historyMode: 'compacted'`) to reuse compaction summaries
+  while preserving idle `/compact` checkpoints and rescuing mid-turn shadowed user prompts.
+- Scopes the preview read-only guard across host HOC/factory re-entry boundaries so the left `TurnNavigator` rail,
+  message Copy, question-reply copy, plan cards, and deliverables stay interactive alongside frame-wrapping plugins.

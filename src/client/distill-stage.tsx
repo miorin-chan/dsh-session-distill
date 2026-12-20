@@ -33,6 +33,7 @@ import type {
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import {
   Button,
+  Checkbox,
   IconChevronDownOutlineRegular,
   IconChevronLeftOutlineRegular,
   IconWarningOutlineRegular,
@@ -53,6 +54,7 @@ import {
   DISTILL_PREVIEW_PATH,
   DISTILL_PREVIEW_SESSION_PATH,
   type DistillCreateResponse,
+  type DistillHistoryMode,
   type DistillLevel,
   type DistillPreviewResponse,
   type DistillPreviewSessionResponse,
@@ -293,6 +295,7 @@ export function DistillStage({
   const [errorText, setErrorText] = useState<string | undefined>()
   const [preview, setPreview] = useState<DistillPreviewResponse | undefined>()
   const [level, setLevel] = useState<DistillLevel>('summary')
+  const [historyMode, setHistoryMode] = useState<DistillHistoryMode>('transcript')
   const [throughTurn, setThroughTurn] = useState(1)
   const [title, setTitle] = useState('')
   const [titleEdited, setTitleEdited] = useState(false)
@@ -314,11 +317,15 @@ export function DistillStage({
   const updateAbortRef = useRef<AbortController | undefined>(undefined)
   const updateSeqRef = useRef(0)
   const submitErrorSeqRef = useRef(0)
-  const mountedConditionRef = useRef<{ level: DistillLevel; throughTurn: number } | undefined>(undefined)
+  const mountedConditionRef = useRef<{ level: DistillLevel; throughTurn: number; historyMode: DistillHistoryMode } | undefined>(undefined)
   const initialPanelRef = useRef<string | null>(getLayout()?.panelInfo?.getSnapshot().activePanelId ?? null)
   const initialMainSessionRef = useRef<string | undefined>(mainRetainedSessionId(getSessions()))
   const titleRef = useRef(title)
+  const levelRef = useRef(level)
+  const historyModeRef = useRef(historyMode)
   titleRef.current = title
+  levelRef.current = level
+  historyModeRef.current = historyMode
   creatingRef.current = creating
 
   const showSubmitError = useCallback((text: string): void => {
@@ -572,6 +579,7 @@ export function DistillStage({
     setErrorText(undefined)
     setSubmitError(undefined)
     setTitleEdited(false)
+    setHistoryMode('transcript')
     setSwitchingPreview(false)
     mountedConditionRef.current = undefined
     const isCurrent = () => aliveRef.current && !controller.signal.aborted
@@ -579,6 +587,7 @@ export function DistillStage({
       sessionId: request.sessionId,
       locale,
       level: 'summary',
+      historyMode: 'transcript',
     })
     if (request.anchorMessageId !== undefined && request.anchorMessageId !== '') {
       params.set('anchorMessageId', request.anchorMessageId)
@@ -601,6 +610,7 @@ export function DistillStage({
       const next = payload as DistillPreviewResponse
       const initialTurn = next.previewThroughTurn ?? (next.defaultThroughTurn || next.totalTurns || 1)
       const initialLevel = next.previewLevel ?? 'summary'
+      const initialMode = next.historyMode ?? 'transcript'
       const initialTitle = defaultTitle(next.sourceTitle, initialLevel, t)
       let mounted: DisplayedPreview | undefined
       if (next.totalTurns > 0 && typeof next.previewSessionId === 'string') {
@@ -614,9 +624,10 @@ export function DistillStage({
           return
         }
       }
-      mountedConditionRef.current = { level: initialLevel, throughTurn: initialTurn }
+      mountedConditionRef.current = { level: initialLevel, throughTurn: initialTurn, historyMode: initialMode }
       setPreview(next)
       setLevel(initialLevel)
+      setHistoryMode(initialMode)
       setThroughTurn(initialTurn)
       setTitle(initialTitle)
       if (mounted !== undefined) swapDisplayed(mounted, true)
@@ -631,6 +642,74 @@ export function DistillStage({
     }
   }, [activatePreviewSession, locale, request.anchorMessageId, request.sessionId, retryToken, swapDisplayed, t])
 
+  // Switch between full transcript distillation and compacted-history folding.
+  const handleHistoryModeChange = useCallback((nextMode: DistillHistoryMode): void => {
+    if (creatingRef.current || nextMode === historyModeRef.current) return
+    const prevMode = historyModeRef.current
+    setHistoryMode(nextMode)
+    setTurnMenuOpen(false)
+    setSwitchingPreview(true)
+    setSubmitError(undefined)
+    updateAbortRef.current?.abort()
+    const controller = new AbortController()
+    updateAbortRef.current = controller
+    const seq = ++updateSeqRef.current
+    const isCurrent = () => aliveRef.current && !controller.signal.aborted && seq === updateSeqRef.current
+    const activeLevel = levelRef.current
+    const params = new URLSearchParams({
+      sessionId: request.sessionId,
+      locale,
+      level: activeLevel,
+      historyMode: nextMode,
+    })
+    if (request.anchorMessageId !== undefined && request.anchorMessageId !== '') {
+      params.set('anchorMessageId', request.anchorMessageId)
+    }
+    void fetch(`${DISTILL_PREVIEW_PATH}?${params.toString()}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    }).then(async response => {
+      const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewResponse> & { error?: string } | undefined
+      if (!isCurrent()) {
+        if (payload?.previewSessionId) releasePreviewOnHost(payload.previewSessionId)
+        return
+      }
+      if (!response.ok || payload === undefined || !Array.isArray(payload.turns)) {
+        setHistoryMode(prevMode)
+        showSubmitError(t(errorKeyOf(payload?.error, 'loadFailed')))
+        setSwitchingPreview(false)
+        return
+      }
+      const next = { ...payload, historyMode: payload.historyMode ?? nextMode } as DistillPreviewResponse
+      const nextTurn = next.previewThroughTurn ?? (next.defaultThroughTurn || next.totalTurns || 1)
+      let nextEntry: DisplayedPreview | undefined
+      if (next.totalTurns > 0 && typeof next.previewSessionId === 'string') {
+        try {
+          nextEntry = await activatePreviewSession(next.previewSessionId, controller.signal, isCurrent)
+          if (nextEntry === undefined) return
+        } catch {
+          if (!isCurrent()) return
+          setHistoryMode(prevMode)
+          showSubmitError(t('loadFailed'))
+          setSwitchingPreview(false)
+          return
+        }
+      }
+      mountedConditionRef.current = { level: activeLevel, throughTurn: nextTurn, historyMode: nextMode }
+      setPreview(next)
+      setThroughTurn(nextTurn)
+      if (nextEntry !== undefined) swapDisplayed(nextEntry, true)
+      else swapDisplayed(undefined, true)
+      setSwitchingPreview(false)
+    }).catch(() => {
+      if (!isCurrent()) return
+      setHistoryMode(prevMode)
+      showSubmitError(t('loadFailed'))
+      setSwitchingPreview(false)
+    })
+  }, [activatePreviewSession, locale, request.anchorMessageId, request.sessionId, showSubmitError, swapDisplayed, t])
+
   // Keep default title synced until manually edited.
   useEffect(() => {
     if (preview !== undefined && !titleEdited) {
@@ -640,9 +719,20 @@ export function DistillStage({
 
   // Swap the ephemeral preview Session whenever tier or turn cutpoint changes.
   useEffect(() => {
-    if (phase !== 'ready' || preview === undefined || preview.totalTurns === 0) return
+    if (
+      phase !== 'ready'
+      || preview === undefined
+      || preview.totalTurns === 0
+      || (preview.historyMode ?? 'transcript') !== historyMode
+    ) return
     const mounted = mountedConditionRef.current
-    if (mounted !== undefined && mounted.level === level && mounted.throughTurn === throughTurn && displayedRef.current !== undefined) {
+    if (
+      mounted !== undefined
+      && mounted.level === level
+      && mounted.throughTurn === throughTurn
+      && mounted.historyMode === historyMode
+      && displayedRef.current !== undefined
+    ) {
       return
     }
     mountedConditionRef.current = undefined
@@ -663,6 +753,7 @@ export function DistillStage({
         sessionId: request.sessionId,
         level,
         throughTurn,
+        historyMode,
         ...(titleRef.current.trim() === '' ? {} : { title: titleRef.current.trim() }),
         locale,
       }),
@@ -680,6 +771,7 @@ export function DistillStage({
       try {
         const nextEntry = await activatePreviewSession(payload.previewSessionId, controller.signal, isCurrent)
         if (nextEntry === undefined) return
+        mountedConditionRef.current = { level, throughTurn, historyMode }
         swapDisplayed(nextEntry, true)
         setSwitchingPreview(false)
       } catch {
@@ -692,7 +784,7 @@ export function DistillStage({
       showSubmitError(t('loadFailed'))
       setSwitchingPreview(false)
     })
-  }, [activatePreviewSession, level, locale, phase, preview, request.sessionId, showSubmitError, swapDisplayed, throughTurn, t])
+  }, [activatePreviewSession, historyMode, level, locale, phase, preview, request.sessionId, showSubmitError, swapDisplayed, throughTurn, t])
 
   const tierOptions = useMemo<readonly SegmentedControlOption<DistillLevel>[]>(() => (
     (['outline', 'summary', 'detailed'] as const).map(value => ({ value, label: t(TIER_TEXT_KEYS[value].label) }))
@@ -751,6 +843,7 @@ export function DistillStage({
           sessionId: request.sessionId,
           level,
           throughTurn,
+          historyMode,
           title: title.trim(),
           locale,
           ...(request.workspaceId ?? preview.workspaceId
@@ -947,6 +1040,20 @@ export function DistillStage({
                     </Button>
                   )}
                 />
+              ) : null}
+              {preview?.hasCompaction === true ? (
+                <Tooltip label={t('useCompactedHistoryTooltip')} side="top">
+                  <span className="dsh-distill-compaction-option" data-distill-compaction-option="">
+                    <Checkbox
+                      checked={historyMode === 'compacted'}
+                      disabled={creating || switchingPreview}
+                      label={t('useCompactedHistory')}
+                      onChange={checked => {
+                        handleHistoryModeChange(checked ? 'compacted' : 'transcript')
+                      }}
+                    />
+                  </span>
+                </Tooltip>
               ) : null}
             </div>
             <div className="dsh-distill-dock-actions">

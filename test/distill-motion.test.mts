@@ -128,6 +128,7 @@ async function mountClientHarness(options: HarnessOptions = {}) {
   assert.equal(loaded?.id, '@miorin/dsh-session-distill')
 
   const Button = (props: Record<string, unknown>) => React.createElement('button', props, props.children as React.ReactNode)
+  const Checkbox = (props: Record<string, unknown>) => React.createElement('input', { type: 'checkbox', ...props })
   const Tooltip = (props: Record<string, unknown>) => React.createElement(React.Fragment, null, props.children as React.ReactNode)
   const Tag = (props: Record<string, unknown>) => React.createElement('span', props, props.children as React.ReactNode)
   const Toast = (props: Record<string, unknown>) => React.createElement('div', { 'data-toast': '', ...props })
@@ -143,6 +144,7 @@ async function mountClientHarness(options: HarnessOptions = {}) {
     if (id === '@deepseek-ai/dsh-client-ui-primitives') {
       return {
         Button,
+        Checkbox,
         IconChevronDownOutlineRegular: Icon,
         IconChevronLeftOutlineRegular: Icon,
         IconWarningOutlineRegular,
@@ -187,6 +189,7 @@ async function mountClientHarness(options: HarnessOptions = {}) {
 
   return {
     styles,
+    Checkbox,
     Tooltip,
     Tag,
     Toast,
@@ -469,6 +472,206 @@ test('injected stylesheet aligns dock card elevation stroke, width axis, title i
   assert.equal(css.includes('.dsh-distill-error'), false)
   assert.equal(css.includes('rgba(220, 38, 38'), false)
   assert.equal(css.includes('.dsh-session-distill-btn:focus-visible'), false)
+  // Third-party plugin scoping stops at host HOC/factory re-entry so TurnNavigator and native reading controls remain live.
+  assert.match(css, /@scope\s*\(\.dsh-distill-native\s+\[data-plugin\]:not\(\[data-plugin\^="@deepseek-ai\/"\],\s*\[data-plugin="@miorin\/dsh-session-distill"\]\)\)\s+to\s+\(:is\(\[data-slot-children\],\s*\[data-slot-factory-children\]\)\[data-plugin\^="@deepseek-ai\/"\]\)/)
+  assert.ok(css.includes('[data-clock] > button:first-of-type'), 'native Copy button must remain allowed')
+  assert.ok(css.includes('[data-question-reply] button'), 'QuestionReplyBubble copy button must remain allowed')
+  assert.ok(css.includes('button[data-plan-card]'), 'PlanCard button must remain allowed')
+  assert.match(css, /:is\(\[data-clock\] \*\):is\(button, \[role="button"\]\)\s*\{\s*display:\s*none !important;\s*\}/)
+})
+
+test('read-only guard respects host HOC re-entry for TurnNavigator and reading controls while blocking third-party and mutating actions', async () => {
+  const { allowed, distillPreviewEvents, HOST_REENTRY, PLUGIN_ANCHOR, readingControls, SAFE } = await import('../src/client/controls.ts')
+  interface FakeNode {
+    readonly parentElement: FakeNode | null
+    readonly selectors: ReadonlySet<string>
+    contains(other: FakeNode | null): boolean
+    matches(selector: string): boolean
+    closest(selector: string): FakeNode | null
+  }
+  const makeNode = (parentElement: FakeNode | null, selectors: readonly string[]): FakeNode => {
+    const set = new Set(selectors)
+    const node: FakeNode = {
+      parentElement,
+      selectors: set,
+      contains(other) {
+        for (let cur = other; cur !== null; cur = cur.parentElement) {
+          if (cur === node) return true
+        }
+        return false
+      },
+      matches(selector) {
+        if (set.has(selector)) return true
+        // Split top-level comma-separated selectors without breaking commas inside :not(...)/:is(...).
+        let depth = 0
+        let start = 0
+        for (let i = 0; i <= selector.length; i += 1) {
+          const ch = selector[i]
+          if (ch === '(') depth += 1
+          else if (ch === ')') depth -= 1
+          else if ((ch === ',' && depth === 0) || i === selector.length) {
+            if (set.has(selector.slice(start, i).trim())) return true
+            start = i + 1
+          }
+        }
+        return false
+      },
+      closest(selector) {
+        for (let cur: FakeNode | null = node; cur !== null; cur = cur.parentElement) {
+          if (cur.matches(selector)) return cur
+        }
+        return null
+      },
+    }
+    return node
+  }
+
+  const root = makeNode(null, ['.dsh-distill-native'])
+  const caesuraWrap = makeNode(root, [PLUGIN_ANCHOR])
+  const hostReentry = makeNode(caesuraWrap, [HOST_REENTRY])
+  const navBtn = makeNode(hostReentry, ['button', 'nav button[data-index]', readingControls])
+  const copyBtn = makeNode(hostReentry, ['button', '[data-clock] > button:first-of-type', readingControls])
+  const questionCopyBtn = makeNode(hostReentry, ['button', '[data-question-reply] button', readingControls])
+  const planCardBtn = makeNode(hostReentry, ['button', 'button[data-plan-card]', readingControls])
+  const forkBtn = makeNode(hostReentry, ['button'])
+  const caesuraOwnBtn = makeNode(caesuraWrap, ['button', readingControls])
+  const vouchedPluginBtn = makeNode(caesuraWrap, ['button', SAFE])
+
+  assert.equal(allowed(navBtn as unknown as Element, root as unknown as Element), true, 'TurnNavigator inside host re-entry must be clickable')
+  assert.equal(allowed(copyBtn as unknown as Element, root as unknown as Element), true, 'native Copy button inside host re-entry must be clickable')
+  assert.equal(allowed(questionCopyBtn as unknown as Element, root as unknown as Element), true, 'QuestionReplyBubble copy must be clickable')
+  assert.equal(allowed(planCardBtn as unknown as Element, root as unknown as Element), true, 'PlanCard must be clickable')
+  assert.equal(allowed(forkBtn as unknown as Element, root as unknown as Element), false, 'Fork button must stay blocked')
+  assert.equal(allowed(caesuraOwnBtn as unknown as Element, root as unknown as Element), false, 'third-party button outside host re-entry must stay blocked')
+  assert.equal(allowed(vouchedPluginBtn as unknown as Element, root as unknown as Element), true, 'explicitly vouched button remains allowed')
+
+  // Capture-phase click handler allows TurnNavigator and blocks Fork.
+  let navBlocked = false
+  distillPreviewEvents.onClickCapture!({
+    target: navBtn,
+    currentTarget: root,
+    preventDefault() { navBlocked = true },
+    stopPropagation() { navBlocked = true },
+  } as never)
+  assert.equal(navBlocked, false)
+
+  let forkBlocked = false
+  distillPreviewEvents.onClickCapture!({
+    target: forkBtn,
+    currentTarget: root,
+    preventDefault() { forkBlocked = true },
+    stopPropagation() { forkBlocked = true },
+  } as never)
+  assert.equal(forkBlocked, true)
+})
+
+test('compaction history option appears only when hasCompaction is true and toggles between transcript and compacted modes', async t => {
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  const previewUrls: string[] = []
+  const createBodies: Record<string, unknown>[] = []
+  const harness = await mountClientHarness({
+    fetch: async (url, init) => {
+      if (url.startsWith('/api/dsh-session-distill/preview?')) {
+        previewUrls.push(url)
+        const mode = new URL(`http://localhost${url}`).searchParams.get('historyMode') === 'compacted' ? 'compacted' : 'transcript'
+        return {
+          ok: true,
+          json: async () => ({
+            sourceTitle: 'Compacted Chat',
+            totalTurns: mode === 'compacted' ? 1 : 2,
+            defaultThroughTurn: mode === 'compacted' ? 1 : 2,
+            hasCompaction: true,
+            historyMode: mode,
+            previewLevel: 'summary',
+            previewThroughTurn: mode === 'compacted' ? 1 : 2,
+            turns: mode === 'compacted'
+              ? [{
+                turn: 1, promptExcerpt: 'Rescued Turn 2', sourceTokens: 500,
+                tiers: {
+                  outline: { tokens: 120, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                  summary: { tokens: 200, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                  detailed: { tokens: 300, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                },
+              }]
+              : [
+                {
+                  turn: 1, promptExcerpt: 'Original Turn 1', sourceTokens: 1000,
+                  tiers: {
+                    outline: { tokens: 200, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                    summary: { tokens: 400, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                    detailed: { tokens: 800, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                  },
+                },
+                {
+                  turn: 2, promptExcerpt: 'Original Turn 2', sourceTokens: 500,
+                  tiers: {
+                    outline: { tokens: 120, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                    summary: { tokens: 200, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                    detailed: { tokens: 300, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                  },
+                },
+              ],
+          }),
+        }
+      }
+      if (url === '/api/dsh-session-distill/create') {
+        createBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        return { ok: true, json: async () => ({ ok: true, sessionId: 'session-new' }) }
+      }
+      return { ok: false, json: async () => ({}) }
+    },
+  })
+
+  const translate = (key: string) => key
+  let renderer!: ReturnType<typeof TestRenderer.create>
+  await TestRenderer.act(async () => {
+    renderer = TestRenderer.create(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(harness.ActionButton, { sessionId: 'session-source', messageId: 'msg-1', t: translate }),
+        React.createElement(harness.OverlayHost, {
+          t: translate,
+          SessionProvider: ({ children }: { children: React.ReactNode }) => React.createElement(React.Fragment, null, children),
+          renderSlot: () => null,
+        }),
+      ),
+    )
+  })
+  t.after(async () => {
+    await TestRenderer.act(async () => { renderer.unmount() })
+    harness.dispose()
+  })
+
+  const trigger = renderer.root.find(node => node.props?.['data-session-distill-trigger'] === '')
+  await TestRenderer.act(async () => {
+    ;(trigger.props.onClick as (event: { currentTarget: { getBoundingClientRect: () => DOMRectInit } }) => void)({
+      currentTarget: { getBoundingClientRect: () => ({ left: 486, top: 346, width: 28, height: 28 }) },
+    })
+  })
+
+  // Initial load requests transcript mode and renders unchecked Checkbox.
+  assert.equal(previewUrls.length, 1)
+  assert.ok(previewUrls[0]!.includes('historyMode=transcript'))
+  const checkbox = renderer.root.find(node => node.type === harness.Checkbox)
+  assert.equal(checkbox.props.checked, false)
+  assert.equal(checkbox.props.label, 'useCompactedHistory')
+
+  // Checking the Checkbox switches to compacted mode via GET /preview and propagates historyMode to /create.
+  await TestRenderer.act(async () => {
+    ;(checkbox.props.onChange as (next: boolean) => void)(true)
+  })
+  assert.equal(previewUrls.length, 2)
+  assert.ok(previewUrls[1]!.includes('historyMode=compacted'))
+  assert.equal(renderer.root.find(node => node.type === harness.Checkbox).props.checked, true)
+
+  const confirmBtn = renderer.root.find(node => node.props?.['data-distill-confirm'] === '')
+  await TestRenderer.act(async () => {
+    ;(confirmBtn.props.onClick as () => void)()
+  })
+  assert.equal(createBodies.length, 1)
+  assert.equal(createBodies[0]!.historyMode, 'compacted')
+  assert.equal(createBodies[0]!.throughTurn, 1)
 })
 
 test('ready stage uses native Tag, top autoFocus Menu, Toast errors, unified StateDot, title blur, user width, and layer-safe Escape', async t => {
@@ -582,6 +785,8 @@ test('ready stage uses native Tag, top autoFocus Menu, Toast errors, unified Sta
   // Saved percentage renders as native Tag with info tone (not a custom pill span).
   const tags = renderer.root.findAll(node => node.type === harness.Tag)
   assert.ok(tags.some(node => node.props.tone === 'info'))
+  // Compaction option stays hidden when source session has no compaction checkpoints.
+  assert.equal(renderer.root.findAll(node => node.type === harness.Checkbox).length, 0)
 
   // Pressing Enter in the title input blurs it instead of creating a session.
   const titleInput = renderer.root.find(node => node.props?.id === 'dsh-distill-title-input')

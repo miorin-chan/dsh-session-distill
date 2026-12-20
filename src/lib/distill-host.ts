@@ -397,6 +397,7 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
         ...(source.agentPreset === undefined ? {} : { agentPreset: source.agentPreset }),
         ...(input.anchorMessageId === undefined ? {} : { anchorMessageId: input.anchorMessageId }),
         ...(input.locale === undefined ? {} : { locale: input.locale }),
+        ...(input.historyMode === undefined ? {} : { historyMode: input.historyMode }),
       })
       if (preview.totalTurns === 0 || source.cwd === '') return jsonResponse(preview)
       const previewLevel = input.level ?? 'summary'
@@ -409,6 +410,7 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
         throughTurn: previewThroughTurn,
         title: preview.sourceTitle,
         ...(input.locale === undefined ? {} : { locale: input.locale }),
+        ...(input.historyMode === undefined ? {} : { historyMode: input.historyMode }),
       })
       const previewSessionId = pool.mount({
         sourceSessionId: input.sessionId,
@@ -435,6 +437,7 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
         throughTurn: input.throughTurn,
         title: input.title ?? input.sessionId,
         ...(input.locale === undefined ? {} : { locale: input.locale }),
+        ...(input.historyMode === undefined ? {} : { historyMode: input.historyMode }),
       })
       if (!distilled.ok) return distilled.response
       const previewSessionId = pool.mount({
@@ -461,6 +464,7 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
         throughTurn: input.throughTurn,
         title: input.title,
         ...(input.locale === undefined ? {} : { locale: input.locale }),
+        ...(input.historyMode === undefined ? {} : { historyMode: input.historyMode }),
       })
       if (!distilled.ok) return distilled.response
       const workspace = findWorkspace(deps.workspaceRegistry, input.sessionId, source.cwd, input.workspaceId)

@@ -36,11 +36,15 @@
   - 顶部保留原生风格标题栏：返回按钮、可原地编辑的新会话标题（手动修改前随档位联动，
     默认 `<原标题> · <档位>`）与只读预览状态标记。
     在 macOS 折叠侧栏状态下，展开左侧栏按钮仍保持可点击。
-  - 中部直接复用 DSH 原生 `SessionProvider` 与 `conversation.content`（`embedded`），基于仅驻留内存、
-    永不落盘且不出现在侧栏的临时 `Session`（`origin: 'side'`）真实渲染消息、工具卡片、失败终端退出码与待办面板。
-    预览视图为只读，隐藏发送框与 Fork/回退/提炼等改写按钮，保留滚动、正文复制、代码复制、展开工具详情与文件预览。
+  - 中部直接复用 DSH 原生 `SessionProvider` 与 `conversation.content`（`embedded`），
+    基于仅驻留内存、永不落盘且不出现在侧栏的临时 `Session`（`origin: 'side'`）真实渲染消息、
+    问答气泡、计划卡片、工具卡片、失败终端退出码与待办面板。
+    预览视图为只读，隐藏发送框与 Fork/回退/提炼等改写按钮，保留滚动、
+    左侧会话进度跳转（即使被第三方框架插件包装也通过宿主重入边界保持可用）、正文与问答复制、代码复制、
+    展开工具详情、计划与文件预览。
   - 底部浮动卡片与原生输入卡片尺寸、材质一致，常驻在 `SessionProvider` 外侧以避免切换时闪动或丢失焦点：
     提供三档 `SegmentedControl`（**骨架** / **摘要** / **详细**）、截至轮次 `Menu`（`1..N`）、
+    （当源会话包含压缩记录时显示的）**沿用历史压缩摘要**原生 `Checkbox` 选项、
     实时估算 token 节省量与工具保留/折叠计数，以及 **取消** 与 **创建新会话** 按钮。
 
 ### 三档结构化提取规则
@@ -59,6 +63,14 @@
   保留 `user/message`、`assistant/message`、`tool/result` 中的多模态块（如 `image`）并重放 `image/offload` 标记；
   保留工具对应的 `deliverables/presented`（重映射 `callId`），
   并在 `assistant/message` 内容被改动时剥离失效的 `replayState`。
+- **用户互动与 PTC 子调用保留**：`ask_user_question`、`request_user_input`、`exit_plan_mode` 属于用户互动工具，
+  无论原生调用还是 PTC 内的 `tool/ptc-dispatch-start` / `tool/ptc-dispatch`，
+  在全三档均完整保留且不截断问答 JSON 与计划 Markdown，
+  以确保预览与新会话均能原生渲染 `QuestionReplyBubble` 与 `PlanCard`；
+  当父级 `run_code` 被保留时原样重映射重放 PTC 子调用，
+  当父级 `run_code` 被折叠或舍弃时将其中已结清的交互子调用提升为独立 V4 工具三元组。
+  超时问答对应的后续 `user-question-reply` 同步重映射 `callId`，
+  并对已保留助手回复对应的 `action-cards/decision` 重映射 `cardId` 保留。
 - **会话状态延续**：截至切点继承最新 `agent-preset/selected`、`model/selection`、
   `workspace-root/change`（含遗留 `working-directory/change` 提升）、有效 `plan/mode`、
   `permission/preset`、`sandbox/mode`、`approval/policy` 与非空 `todo/write`（显式清空会覆盖旧待办），
@@ -68,13 +80,21 @@
 
 | 档位 | 保留内容 | 舍弃或裁剪 |
 | --- | --- | --- |
-| 骨架（`outline`） | `user`、`goal`、`recall`（`session-reference`）、`relay`、`user-question-reply`、`user-approval`、`compact-checkpoint`；各段回复与媒体块（无回复时补单行注记）；非空最新 `todo/write` | 环境快照/目录、`instructions`、第三方扩展上下文、`notice`、全部思考过程与全部工具调用 |
-| 摘要（`summary`，默认） | 在骨架基础上保留非 baseline `instructions`（含 `skill-invocation`）及未知第三方上下文；失败/异常工具完整 V4 三元组（输出 ≤ 2400 字符，保留 `\n[exit code: N]`、多模态与对应交付物）、常规工具单行摘要 | 环境快照/目录、`notice`、思考过程与常规工具冗长载荷 |
-| 详细（`detailed`） | 在摘要基础上保留 `notice`、裁剪后的思考过程（每轮预算 ≤ 1200 字符）、全部已结清工具 V4 三元组（常规 ≤ 2400 字符、异常 ≤ 6000 字符，`meta.lines` ≤ 40 行，保留 `\n[exit code: N]`、多模态与对应交付物） | 环境快照/目录、超长输出与大段思考 |
+| 骨架（`outline`） | `user`、`goal`、`recall`（`session-reference`）、`relay`、`user-question-reply`、`user-approval`、`compact-checkpoint`；用户互动工具（`ask_user_question`、`request_user_input`、`exit_plan_mode`，含 PTC 提升）完整三元组与 `action-cards/decision`；各段回复与媒体块（无回复时补单行注记）；非空最新 `todo/write` | 环境快照/目录、`instructions`、第三方扩展上下文、`notice`、全部思考过程与非交互工具调用 |
+| 摘要（`summary`，默认） | 在骨架基础上保留非 baseline `instructions`（含 `skill-invocation`）及未知第三方上下文；失败/异常工具完整 V4 三元组（输出 ≤ 2400 字符，保留 `\n[exit code: N]`、多模态、PTC 子调用与对应交付物）、常规非交互工具单行摘要 | 环境快照/目录、`notice`、思考过程与常规非交互工具冗长载荷 |
+| 详细（`detailed`） | 在摘要基础上保留 `notice`、裁剪后的思考过程（每轮预算 ≤ 1200 字符）、全部已结清工具 V4 三元组（用户互动工具不截断；常规 ≤ 2400 字符、异常 ≤ 6000 字符，`meta.lines` ≤ 40 行，保留 `\n[exit code: N]`、多模态、PTC 子调用与对应交付物） | 环境快照/目录、超长常规输出与大段思考 |
 
-源会话若包含 `surfaceOp` 替换记录（如单节点 `tool/result` 裁剪或 `compact-checkpoint` 区间替换），
-提取引擎按 surface 折叠顺序读取有效节点，避免复活已被屏蔽的历史载荷；若某轮全部消息均被后续压缩屏蔽，
-则跳过该幽灵轮次并保留其中的状态与 `goal/change` 记录。
+源会话若包含 `surfaceOp` 替换记录，提供两种历史处理模式：
+
+- **默认（按原会话全量轮次，`historyMode: 'transcript'`）**：以 `append` 源事件重建全部已完成轮次，
+  仅应用单节点 `tool/result` 裁剪（含空闲压缩恢复阶段产生的裁剪）与 `image/offload` 标记，
+  忽略跨轮 `compact-checkpoint` 区间替换，从而在已触发自动压缩或 `/compact` 的长会话中仍完整保留各轮用户提问气泡与互动，
+  并交由三档做确定性重新提炼。
+- **可选（沿用历史压缩摘要，`historyMode: 'compacted'`）**：
+  仅当源会话存在 `compact-checkpoint` 替换记录时在底部控制卡片提供切换选项。
+  开启后按 `surfaceOp` 折叠顺序沿用压缩摘要并跳过已被完全屏蔽的旧轮次（保留其状态与 `goal/change` 链）；
+  同时保留空闲手动 `/compact` 产生的 `compact-checkpoint`（挂接到下一轮开头或作为独立摘要轮），
+  并在轮内自动压缩屏蔽了当轮开头 `user/message` 时按原时序保留该用户提问气泡，避免界面缺失用户发言。
 
 ### 边界与不做的事
 
@@ -89,9 +109,10 @@
 
 | 场景 | 可观察结果 |
 | --- | --- |
-| 整窗展开与原生渲染 | 点击 **提炼** 或执行 `/distill` 后从触发位置展开并精确覆盖整个会话窗口（左侧栏仍可见），中部由原生 `ChatView` 真实渲染各档位消息、失败退出码卡片与折叠摘要；临时预览会话不会泄漏到侧栏，关闭或确认后立即释放。 |
-| 三档单调性 | 对同一源会话与切点，估算 token 满足 `骨架 ≤ 摘要 ≤ 详细 ≤ 源会话`，且工具数与失败数统计准确。 |
-| 语义保真与上下文分层 | `<system-reminder>` 环境快照与目录不会出现在提炼结果或伪装为用户发言；保留的 `session-reference`、`skill-invocation`、`compact-checkpoint`、`relay`、`notice`、`user-question-reply` 等原样保留 `source` 并由原生 `ChatView` 按对应形态渲染。 |
+| 整窗展开与原生渲染 | 点击 **提炼** 或执行 `/distill` 后从触发位置展开并精确覆盖整个会话窗口（左侧栏仍可见），中部由原生 `ChatView` 真实渲染各档位用户气泡、问答气泡、计划卡片、失败退出码卡片与折叠摘要；左侧会话进度可正常点击跳转且正文复制可用；临时预览会话不会泄漏到侧栏，关闭或确认后立即释放。 |
+| 三档单调性 | 对同一源会话、历史模式与切点，估算 token 满足 `骨架 ≤ 摘要 ≤ 详细 ≤ 源会话`，且工具数与失败数统计准确。 |
+| 语义保真与互动保留 | `<system-reminder>` 环境快照与目录不会出现在提炼结果或伪装为用户发言；`ask_user_question`、`request_user_input`、`exit_plan_mode`（含原生与 PTC）及 `action-cards/decision` 在全三档均完整保留并原生渲染；保留的 `session-reference`、`skill-invocation`、`compact-checkpoint`、`relay`、`notice`、`user-question-reply` 等原样保留 `source` 并同步重映射 `callId`。 |
+| 历史压缩双模式 | 已压缩长会话默认按 `transcript` 模式保留全部已完成轮次的用户提问与互动；勾选 **沿用历史压缩摘要**（`compacted` 模式）后按压缩摘要折叠旧轮次，同时保留空闲 `/compact` 摘要与当轮被屏蔽的用户提问气泡。 |
 | 时序、多模态与状态延续 | 轮内中途插话与后续工具保持先后顺序且每步至多一条 `assistant/message`；多模态块与 `image/offload` 标记、对应工具的 `deliverables/presented`、最新 `workspace-root/change`/`plan/mode`/权限/待办（含清空）及完整 `goal/change` 链均正确延续至切点；被完全屏蔽的旧轮次不产生空轮。 |
 | V4 合法性与原生渲染 | 导出的新会话通过 V4 生命周期校验（工具三元组配对、`system/message` 头节点、`session/title` `messageSeqs: []`）；保留的失败命令正确渲染非零退出码卡片。 |
 | ACP 与普通会话通用 | 在托管中的 ACP 会话第 1 轮回复旁点击提炼，创建出的新原生会话保留失败命令与待办、移除冗长读取载荷且不含后续轮次；原 ACP 会话保持不变。 |

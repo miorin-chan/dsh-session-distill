@@ -26,7 +26,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { registerDistillCommand } from './commands.js'
-import { disallowedControls, SAFE } from './controls.js'
+import { control, disallowedControls, HOST_REENTRY, PLUGIN_ANCHOR, VOUCHED } from './controls.js'
 import {
   DISTILL_CONVERSATION_SLOT,
   DistillStage,
@@ -69,7 +69,7 @@ function DistillIcon({ size, className }: { readonly size?: number; readonly cla
   )
 }
 
-const vouched = `${SAFE}, ${SAFE} *`
+const vouched = VOUCHED
 
 const DISTILL_STYLES = `
 .dsh-session-distill-btn {
@@ -263,15 +263,29 @@ const DISTILL_STYLES = `
 .dsh-distill-native [data-slot="conversation.composer"] > :not([data-chain-overlay-fallback]) {
   display: none !important;
 }
-.dsh-distill-native [data-clock] :is(button, [role="button"]):not(${vouched}) {
-  display: none !important;
-}
+/* Disarm disallowed native controls and hide rejected action-row buttons; scope third-party
+   plugin rules so host HOC/factory re-entry (data-slot-children) returns ownership to DSH. */
 :is(${disallowedControls}) {
   cursor: default;
   interactivity: inert;
 }
 :is(${disallowedControls}):is(button, [role="button"]) {
   opacity: 0.55;
+}
+:is(${disallowedControls}):is([data-clock] *):is(button, [role="button"]) {
+  display: none !important;
+}
+@scope (.dsh-distill-native ${PLUGIN_ANCHOR}) to (${HOST_REENTRY}) {
+  :is(${control}):not(${vouched}) {
+    cursor: default;
+    interactivity: inert;
+  }
+  :is(button, [role="button"]):not(${vouched}) {
+    opacity: 0.55;
+  }
+  [data-clock] :is(button, [role="button"]):not(${vouched}) {
+    display: none !important;
+  }
 }
 
 /* Native bottom Distill Control Card matching InputBar width axis, surface, and single elevation stroke. */
@@ -314,6 +328,12 @@ const DISTILL_STYLES = `
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+.dsh-distill-compaction-option {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
 }
 .dsh-distill-dock-actions {
   display: inline-flex;

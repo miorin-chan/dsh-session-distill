@@ -688,10 +688,27 @@ test('session state events, chronological goal/change chain, todo clearing, and 
     next({ type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } }),
   ]
 
-  const atTurn1 = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 1, title: 'Cut 1' })
+  // Default transcript mode (Option A) keeps all original turns despite compaction replacement.
+  const transcriptPreview = analyzeSessionForDistill(events, { sessionId: 's', cwd: '/repo' })
+  assert.equal(transcriptPreview.hasCompaction, true)
+  assert.equal(transcriptPreview.historyMode, 'transcript')
+  assert.equal(transcriptPreview.totalTurns, 3)
+  const transcriptBuilt = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 3, title: 'Transcript' })
+  assertV4Tuples(transcriptBuilt.tuples)
+  const transcriptJson = JSON.stringify(transcriptBuilt.tuples)
+  assert.ok(transcriptJson.includes('GHOST_PROMPT'), 'default transcript mode preserves pre-compaction user prompts')
+  assert.ok(!transcriptJson.includes('COMPACT_SUMMARY'), 'default transcript mode omits compaction replacement checkpoint')
+
+  // Opt-in compacted mode (Option B) honors compaction checkpoints and skips shadowed turns.
+  const compactedPreview = analyzeSessionForDistill(events, { sessionId: 's', cwd: '/repo', historyMode: 'compacted' })
+  assert.equal(compactedPreview.hasCompaction, true)
+  assert.equal(compactedPreview.historyMode, 'compacted')
+  assert.equal(compactedPreview.totalTurns, 2)
+
+  const atTurn1 = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 1, title: 'Cut 1', historyMode: 'compacted' })
   assertV4Tuples(atTurn1.tuples)
   const json1 = JSON.stringify(atTurn1.tuples)
-  assert.ok(!json1.includes('GHOST_PROMPT'), 'shadowed turn must not emit ghost turn')
+  assert.ok(!json1.includes('GHOST_PROMPT'), 'shadowed turn must not emit ghost turn in compacted mode')
   assert.ok(json1.includes('COMPACT_SUMMARY'))
   assert.ok(atTurn1.tuples.some(([t, d]) => t === 'agent-preset/selected' && d.agentPreset === 'architect'))
   assert.ok(atTurn1.tuples.some(([t, d]) => t === 'workspace-root/change' && d.cwd === '/repo/sub'))
@@ -708,7 +725,7 @@ test('session state events, chronological goal/change chain, todo clearing, and 
     ['goal:create', 'round:1', 'goal:complete'],
   )
 
-  const atTurn2 = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 2, title: 'Cut 2' })
+  const atTurn2 = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 2, title: 'Cut 2', historyMode: 'compacted' })
   assertV4Tuples(atTurn2.tuples)
   assert.equal(atTurn2.tuples.some(([t]) => t === 'plan/mode'), false, 'cleared plan/mode must not be emitted')
   assert.equal(atTurn2.tuples.some(([t]) => t === 'todo/write'), false, 'cleared todos must not resurrect earlier list')
@@ -782,4 +799,318 @@ test('boundary cloning isolates inputs, legacy cwd lifts cleanly, and failing-to
     cut2.tuples.find(([t]) => t === 'workspace-root/change')?.[1],
     { cwd: '/explicit/root', host: { kind: 'local' } },
   )
+})
+
+test('interactive user questions, plan reviews, PTC dispatches, late reply callId remap, and action-cards survive all three tiers', () => {
+  let seq = 0
+  const next = (e: Omit<RawSessionEvent, 'seq'>): RawSessionEvent => ({ ...e, seq: seq++ })
+  const longCustomAnswer = `Custom user feedback: ${'detail '.repeat(420)}END_ANSWER_MARKER`
+  const longPlanMarkdown = `# Migration Plan\n\n${'- Step item with full rationale\n'.repeat(110)}END_PLAN_MARKER`
+  const nativeAskArgs = JSON.stringify({
+    questions: [{ id: 'q1', header: 'Mode', question: 'Which mode do you want?' }],
+  })
+  const nativeAskResult = JSON.stringify({
+    answers: [{ id: 'q1', selected: ['Mode A'], custom: longCustomAnswer }],
+  })
+  const pendingAskArgs = JSON.stringify({
+    questions: [{ id: 'q-late', question: 'Proceed with deploy?' }],
+  })
+  const pendingAskResult = JSON.stringify({ pending: true, message: 'No answer batch arrived before timeout.' })
+  const lateReplyText = JSON.stringify({
+    type: 'answer_to_pending_question',
+    callId: 'c-ask-late',
+    questions: [{ id: 'q-late', question: 'Proceed with deploy?' }],
+    answers: [{ id: 'q-late', selected: ['Yes'] }],
+  })
+  const ptcAskArgs = {
+    questions: [{ id: 'q-ptc', header: 'Scope', question: 'Include archived sessions?' }],
+  }
+  const ptcAskResult = JSON.stringify({
+    answers: [{ id: 'q-ptc', selected: ['Only active'] }],
+  })
+  const ptcPlanArgs = { plan: longPlanMarkdown }
+
+  const events: RawSessionEvent[] = [
+    next({ type: 'turn/start', data: { turn: 1 } }),
+    next({ type: 'step/start', data: { turn: 1, step: 1 } }),
+    next({
+      type: 'system/message', surfaceOp: 'append',
+      data: { turn: 1, step: 1, message: { id: 'sys-0', role: 'system', source: { kind: 'system-prompt' }, content: [] } },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Plan the migration with me' }] },
+    }),
+    // Step 1: native ask_user_question (in-time) + routine read.
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 1,
+        message: {
+          id: 'a1-s1', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' },
+          content: [
+            { type: 'text', text: 'Let me check two details first.' },
+            { type: 'tool-call', id: 'c-read', name: 'read', arguments: JSON.stringify({ file_path: '/repo/a.ts' }) },
+            { type: 'tool-call', id: 'c-ask-1', name: 'ask_user_question', arguments: nativeAskArgs },
+          ],
+        },
+      },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c-read', name: 'read', arguments: JSON.stringify({ file_path: '/repo/a.ts' }) } }),
+    next({
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 1, step: 1, message: { id: 'tr-r', role: 'tool', source: { kind: 'tool', callId: 'c-read' }, toolCallId: 'c-read', isError: false, content: [{ type: 'text', text: 'ROUTINE_READ_BODY' }] } },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c-ask-1', name: 'ask_user_question', arguments: nativeAskArgs } }),
+    next({
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 1, step: 1, message: { id: 'tr-a1', role: 'tool', source: { kind: 'tool', callId: 'c-ask-1' }, toolCallId: 'c-ask-1', isError: false, content: [{ type: 'text', text: nativeAskResult }] } },
+    }),
+    next({ type: 'step/end', data: { turn: 1, step: 1 } }),
+
+    // Step 2: PTC run_code containing routine read + interactive ask_user_question + interactive exit_plan_mode.
+    next({ type: 'step/start', data: { turn: 1, step: 2 } }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 2,
+        message: {
+          id: 'a1-s2', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' },
+          content: [
+            { type: 'tool-call', id: 'c-ptc', name: 'run_code', arguments: JSON.stringify({ code: 'await ask(); await exit_plan_mode()' }) },
+          ],
+        },
+      },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 2, callId: 'c-ptc', name: 'run_code', arguments: JSON.stringify({ code: 'await ask(); await exit_plan_mode()' }) } }),
+    next({ type: 'tool/ptc-dispatch-start', data: { rootCallId: 'c-ptc', parentCallId: 'c-ptc', subCallId: 'c-ptc:ptc:1', name: 'read', arguments: { file_path: '/repo/b.ts' } } }),
+    next({ type: 'tool/ptc-dispatch', data: { rootCallId: 'c-ptc', parentCallId: 'c-ptc', subCallId: 'c-ptc:ptc:1', name: 'read', arguments: { file_path: '/repo/b.ts' }, isError: false, content: [{ type: 'text', text: 'PTC_READ_BODY' }] } }),
+    next({ type: 'tool/ptc-dispatch-start', data: { rootCallId: 'c-ptc', parentCallId: 'c-ptc', subCallId: 'c-ptc:ptc:2', name: 'ask_user_question', arguments: ptcAskArgs } }),
+    next({ type: 'tool/ptc-dispatch', data: { rootCallId: 'c-ptc', parentCallId: 'c-ptc', subCallId: 'c-ptc:ptc:2', name: 'ask_user_question', arguments: ptcAskArgs, isError: false, content: [{ type: 'text', text: ptcAskResult }] } }),
+    next({ type: 'tool/ptc-dispatch-start', data: { rootCallId: 'c-ptc', parentCallId: 'c-ptc', subCallId: 'c-ptc:ptc:3', name: 'exit_plan_mode', arguments: ptcPlanArgs } }),
+    next({
+      type: 'tool/ptc-dispatch',
+      data: {
+        rootCallId: 'c-ptc', parentCallId: 'c-ptc', subCallId: 'c-ptc:ptc:3',
+        name: 'exit_plan_mode', arguments: ptcPlanArgs, isError: false,
+        content: [{ type: 'text', text: 'Plan approved — plan mode exited; carry out the plan starting with your next step.' }],
+      },
+    }),
+    next({
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 1, step: 2, message: { id: 'tr-ptc', role: 'tool', source: { kind: 'tool', callId: 'c-ptc' }, toolCallId: 'c-ptc', isError: false, content: [{ type: 'text', text: 'run_code finished ok' }] } },
+    }),
+    next({ type: 'step/end', data: { turn: 1, step: 2 } }),
+
+    // Step 3: timed-out ask_user_question followed by late user-question-reply in Step 4 + action card in final reply.
+    next({ type: 'step/start', data: { turn: 1, step: 3 } }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 3,
+        message: {
+          id: 'a1-s3', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' },
+          content: [{ type: 'tool-call', id: 'c-ask-late', name: 'ask_user_question', arguments: pendingAskArgs }],
+        },
+      },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 3, callId: 'c-ask-late', name: 'ask_user_question', arguments: pendingAskArgs } }),
+    next({
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 1, step: 3, message: { id: 'tr-late', role: 'tool', source: { kind: 'tool', callId: 'c-ask-late' }, toolCallId: 'c-ask-late', isError: false, content: [{ type: 'text', text: pendingAskResult }] } },
+    }),
+    next({ type: 'step/end', data: { turn: 1, step: 3 } }),
+
+    next({ type: 'step/start', data: { turn: 1, step: 4 } }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: {
+        id: 'u-late-reply', role: 'user',
+        source: { kind: 'user-question-reply', callId: 'c-ask-late', outcome: 'answered' },
+        content: [{ type: 'text', text: lateReplyText }],
+      },
+    }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 4,
+        message: {
+          id: 'a1-final', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' },
+          content: [{ type: 'text', text: 'Migration complete!\n```action-card\n{"action":"open","title":"Review"}\n```' }],
+        },
+      },
+    }),
+    next({ type: 'step/end', data: { turn: 1, step: 4 } }),
+    next({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+    next({ type: 'action-cards/decision', data: { cardId: 'a1-final', action: 'open', phase: 'dismissed' } }),
+  ]
+
+  const preview = analyzeSessionForDistill(events, { sessionId: 's-int', cwd: '/repo', locale: 'en' })
+  const turn = preview.turns[0]!
+  assert.ok(turn.tiers.outline.tokens <= turn.tiers.summary.tokens)
+  assert.ok(turn.tiers.summary.tokens <= turn.tiers.detailed.tokens)
+  assert.ok(turn.tiers.detailed.tokens <= turn.sourceTokens)
+
+  for (const level of ['outline', 'summary', 'detailed'] as const) {
+    const built = buildDistilledSessionEvents(events, { level, throughTurn: 1, title: `Int ${level}`, locale: 'en' })
+    assertV4Tuples(built.tuples)
+
+    // Native ask_user_question survives untruncated and valid JSON in all 3 tiers.
+    const askResults = built.tuples.filter(([t]) => t === 'tool/result')
+    const nativeResultTuple = askResults.find(([, d]) => {
+      const msg = d.message as { content: { text?: string }[] }
+      return msg.content[0]?.text?.includes('END_ANSWER_MARKER')
+    })
+    assert.ok(nativeResultTuple, `${level} must preserve native ask_user_question untruncated`)
+    const parsedNative = JSON.parse(((nativeResultTuple[1].message as { content: { text: string }[] }).content[0]!).text) as {
+      answers: { custom: string }[]
+    }
+    assert.equal(parsedNative.answers[0]!.custom, longCustomAnswer)
+
+    // Late user-question-reply callId matches the remapped timed-out ask_user_question callId.
+    const lateAskCall = built.tuples.find(([t, d]) =>
+      t === 'tool/call' && d.name === 'ask_user_question' && String(d.arguments).includes('q-late'),
+    )
+    assert.ok(lateAskCall, `${level} must preserve pending ask_user_question`)
+    const mappedLateId = lateAskCall[1].callId as string
+    const lateReplyMsg = built.tuples.find(([t, d]) =>
+      t === 'user/message' && (d.source as { kind: string }).kind === 'user-question-reply',
+    )
+    assert.ok(lateReplyMsg)
+    assert.equal((lateReplyMsg[1].source as { callId: string }).callId, mappedLateId)
+    const parsedLateBody = JSON.parse(((lateReplyMsg[1].content as { text: string }[])[0]!).text) as { callId: string }
+    assert.equal(parsedLateBody.callId, mappedLateId)
+
+    // action-cards/decision cardId remaps to the emitted final assistant/message.id.
+    const finalAssistant = [...built.tuples].reverse().find(([t]) => t === 'assistant/message')
+    assert.ok(finalAssistant)
+    const emittedFinalId = (finalAssistant[1].message as { id: string }).id
+    const decision = built.tuples.find(([t]) => t === 'action-cards/decision')
+    assert.ok(decision, `${level} must preserve action-cards/decision`)
+    assert.equal(decision[1].cardId, emittedFinalId)
+    assert.equal(decision[1].phase, 'dismissed')
+
+    if (level === 'detailed') {
+      // Detailed keeps run_code and replays all PTC dispatches with remapped root/sub IDs and untruncated plan.
+      const ptcCall = built.tuples.find(([t, d]) => t === 'tool/call' && d.name === 'run_code')
+      assert.ok(ptcCall)
+      const ptcDispatches = built.tuples.filter(([t]) => t === 'tool/ptc-dispatch')
+      assert.equal(ptcDispatches.length, 3)
+      for (const [, d] of ptcDispatches) {
+        assert.equal(d.rootCallId, ptcCall[1].callId)
+      }
+      const ptcPlan = ptcDispatches.find(([, d]) => d.name === 'exit_plan_mode')
+      assert.ok(ptcPlan && (ptcPlan[1].arguments as { plan: string }).plan === longPlanMarkdown)
+    } else {
+      // Outline & summary promote interactive PTC sub-calls to standalone V4 tool triplets while dropping/folding run_code.
+      assert.equal(built.tuples.some(([t, d]) => t === 'tool/call' && d.name === 'run_code'), false)
+      assert.equal(built.tuples.some(([t, d]) => t === 'tool/call' && d.name === 'read'), false)
+      const promotedAsk = built.tuples.find(([t, d]) =>
+        t === 'tool/call' && d.name === 'ask_user_question' && String(d.arguments).includes('q-ptc'),
+      )
+      const promotedPlan = built.tuples.find(([t, d]) =>
+        t === 'tool/call' && d.name === 'exit_plan_mode' && String(d.arguments).includes('END_PLAN_MARKER'),
+      )
+      assert.ok(promotedAsk, `${level} must promote PTC ask_user_question`)
+      assert.ok(promotedPlan, `${level} must promote PTC exit_plan_mode untruncated`)
+      assert.equal(JSON.stringify(built.tuples).includes('ROUTINE_READ_BODY'), false)
+      assert.equal(JSON.stringify(built.tuples).includes('PTC_READ_BODY'), false)
+    }
+  }
+})
+
+test('compacted mode rescues mid-turn shadowed user prompt and preserves idle /compact checkpoints, while transcript mode keeps every turn and idle tool prune', () => {
+  let seq = 0
+  const next = (e: Omit<RawSessionEvent, 'seq'>): RawSessionEvent => ({ ...e, seq: seq++ })
+  // Turn 1 (normal) + Turn 2 (mid-turn auto-compaction shadowing Turn 1 AND Turn 2 opening user prompt) + idle /compact at end.
+  const events: RawSessionEvent[] = [
+    next({ type: 'turn/start', data: { turn: 1 } }),
+    next({ type: 'step/start', data: { turn: 1, step: 1 } }),
+    next({ type: 'system/message', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'sys0', role: 'system', source: { kind: 'system-prompt' }, content: [] } } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'TURN1_HUMAN_PROMPT' }] } }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: { turn: 1, step: 1, message: { id: 'a1-t', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"command":"test"}' }] } },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: '{"command":"test"}' } }),
+    next({
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 1, step: 1, message: { id: 'tr1', role: 'tool', source: { kind: 'tool', callId: 'c1' }, toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'RAW_UNPRUNED_BLOB\n[exit code: 1]' }] } },
+    }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'Turn 1 answer' }] } } }),
+    next({ type: 'step/end', data: { turn: 1, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+
+    // Idle single-node tool/result prune outside a turn (e.g. during manual compaction recovery).
+    next({
+      type: 'tool/result', surfaceOp: { op: 'replace', startSeq: 6, endSeq: 6 }, sourceEventSeqs: [6],
+      data: { turn: 1, step: 1, message: { id: 'tr1-pruned', role: 'tool', source: { kind: 'tool', callId: 'c1' }, toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'PRUNED_IDLE_OUTPUT\n[exit code: 1]' }] } },
+    }),
+
+    // Turn 2: opening human prompt (seq 13) gets shadowed by mid-turn auto-compaction (seq 14)!
+    next({ type: 'turn/start', data: { turn: 2 } }),
+    next({ type: 'step/start', data: { turn: 2, step: 1 } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'TURN2_HUMAN_PROMPT' }] } }),
+    next({
+      type: 'user/message', surfaceOp: { op: 'replace', startSeq: 3, endSeq: 13 }, sourceEventSeqs: [3, 4, 10, 7, 13],
+      data: { id: 'cmp-mid', role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'MID_TURN_COMPACT_SUMMARY' }] },
+    }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 2, step: 1, message: { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'Turn 2 answer after compaction' }] } } }),
+    next({ type: 'step/end', data: { turn: 2, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }),
+  ]
+
+  // Default transcript mode (A): keeps Turn 1 + Turn 2 user prompts AND applies idle tool/result prune.
+  const transcriptPreview = analyzeSessionForDistill(events, { sessionId: 's-cmp', cwd: '/repo', locale: 'en' })
+  assert.equal(transcriptPreview.hasCompaction, true)
+  assert.equal(transcriptPreview.totalTurns, 2)
+  const builtA = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 2, title: 'Mode A', locale: 'en' })
+  assertV4Tuples(builtA.tuples)
+  const jsonA = JSON.stringify(builtA.tuples)
+  assert.ok(jsonA.includes('TURN1_HUMAN_PROMPT'))
+  assert.ok(jsonA.includes('TURN2_HUMAN_PROMPT'))
+  assert.ok(jsonA.includes('PRUNED_IDLE_OUTPUT'))
+  assert.equal(jsonA.includes('RAW_UNPRUNED_BLOB'), false)
+  assert.equal(jsonA.includes('MID_TURN_COMPACT_SUMMARY'), false)
+
+  // Compacted mode (B): skips shadowed Turn 1, keeps MID_TURN_COMPACT_SUMMARY, AND rescues Turn 2's shadowed user prompt!
+  const compactedPreview = analyzeSessionForDistill(events, { sessionId: 's-cmp', cwd: '/repo', locale: 'en', historyMode: 'compacted' })
+  assert.equal(compactedPreview.hasCompaction, true)
+  assert.equal(compactedPreview.totalTurns, 1)
+  assert.equal(compactedPreview.turns[0]!.promptExcerpt, 'TURN2_HUMAN_PROMPT')
+  const builtB = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 1, title: 'Mode B', locale: 'en', historyMode: 'compacted' })
+  assertV4Tuples(builtB.tuples)
+  const userMsgsB = builtB.tuples.filter(([t]) => t === 'user/message').map(([, d]) => ({
+    kind: (d.source as { kind: string }).kind,
+    text: ((d.content as { text?: string }[])[0]?.text) ?? '',
+  }))
+  assert.deepEqual(userMsgsB, [
+    { kind: 'user', text: 'TURN2_HUMAN_PROMPT' },
+    { kind: 'compact-checkpoint', text: 'MID_TURN_COMPACT_SUMMARY' },
+  ])
+
+  // Idle manual /compact appended AFTER the final turn: Mode B synthesizes a valid summary turn instead of 0 turns.
+  const withTrailingIdleCompact: RawSessionEvent[] = [
+    ...events,
+    next({
+      type: 'user/message', surfaceOp: { op: 'replace', startSeq: 14, endSeq: 15 }, sourceEventSeqs: [14, 15],
+      data: { id: 'cmp-idle-end', role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'IDLE_FINAL_COMPACT_SUMMARY' }] },
+    }),
+  ]
+  const idleCompactedPreview = analyzeSessionForDistill(withTrailingIdleCompact, {
+    sessionId: 's-idle', cwd: '/repo', locale: 'zh', historyMode: 'compacted',
+  })
+  assert.equal(idleCompactedPreview.totalTurns, 1)
+  const builtIdle = buildDistilledSessionEvents(withTrailingIdleCompact, {
+    level: 'summary', throughTurn: 1, title: 'Idle Compact', locale: 'zh', historyMode: 'compacted',
+  })
+  assertV4Tuples(builtIdle.tuples)
+  assert.ok(JSON.stringify(builtIdle.tuples).includes('IDLE_FINAL_COMPACT_SUMMARY'))
+  assert.ok(JSON.stringify(builtIdle.tuples).includes('已沿用历史压缩摘要'))
+
+  // Mode A on the same trailing-idle-compact session still keeps all 2 original turns!
+  const idleTranscriptPreview = analyzeSessionForDistill(withTrailingIdleCompact, {
+    sessionId: 's-idle', cwd: '/repo', locale: 'zh',
+  })
+  assert.equal(idleTranscriptPreview.totalTurns, 2)
 })

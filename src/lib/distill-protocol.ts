@@ -29,6 +29,9 @@ export function isDistillPreviewSessionId(value: string): boolean {
 export const DISTILL_LEVELS = ['outline', 'summary', 'detailed'] as const
 export type DistillLevel = (typeof DISTILL_LEVELS)[number]
 
+export const DISTILL_HISTORY_MODES = ['transcript', 'compacted'] as const
+export type DistillHistoryMode = (typeof DISTILL_HISTORY_MODES)[number]
+
 export interface DistillTierPreview {
   readonly tokens: number
   readonly keptTools: number
@@ -57,6 +60,8 @@ export interface DistillPreviewResponse {
   readonly agentPreset?: string
   readonly totalTurns: number
   readonly defaultThroughTurn: number
+  readonly hasCompaction: boolean
+  readonly historyMode: DistillHistoryMode
   readonly turns: readonly DistillTurnPreview[]
   readonly previewSessionId?: string
   readonly previewLevel?: DistillLevel
@@ -69,6 +74,7 @@ export interface DistillPreviewParams {
   readonly locale?: string
   readonly level?: DistillLevel
   readonly throughTurn?: number
+  readonly historyMode?: DistillHistoryMode
 }
 
 export type DistillPreviewSessionRequest =
@@ -77,6 +83,7 @@ export type DistillPreviewSessionRequest =
     readonly sessionId: string
     readonly level: DistillLevel
     readonly throughTurn: number
+    readonly historyMode?: DistillHistoryMode
     readonly title?: string
     readonly locale?: string
     readonly previousPreviewSessionId?: string
@@ -95,6 +102,7 @@ export interface DistillCreateRequest {
   readonly sessionId: string
   readonly level: DistillLevel
   readonly throughTurn: number
+  readonly historyMode?: DistillHistoryMode
   readonly title: string
   readonly workspaceId?: string
   readonly locale?: string
@@ -167,12 +175,14 @@ function parseTargetBase(raw: Record<string, unknown>): ValidationResult<{
   readonly sessionId: string
   readonly level: DistillLevel
   readonly throughTurn: number
+  readonly historyMode?: DistillHistoryMode
   readonly locale?: string
 }> {
   const sessionId = parseSourceSessionId(raw.sessionId)
   if (!sessionId.ok) return sessionId
   if (!isDistillLevel(raw.level)) return fail('invalid-level')
   if (!isPositiveTurn(raw.throughTurn)) return fail('invalid-turn')
+  if (raw.historyMode !== undefined && !isDistillHistoryMode(raw.historyMode)) return fail('invalid-history-mode')
   const locale = raw.locale === undefined ? undefined : cleanOptionalText(raw.locale, 32)
   return {
     ok: true,
@@ -180,6 +190,7 @@ function parseTargetBase(raw: Record<string, unknown>): ValidationResult<{
       sessionId: sessionId.value,
       level: raw.level,
       throughTurn: raw.throughTurn,
+      ...(raw.historyMode === undefined ? {} : { historyMode: raw.historyMode }),
       ...(locale === undefined ? {} : { locale }),
     },
   }
@@ -188,6 +199,11 @@ function parseTargetBase(raw: Record<string, unknown>): ValidationResult<{
 /** Narrow a value to one of the three distillation tiers. */
 export function isDistillLevel(value: unknown): value is DistillLevel {
   return value === 'outline' || value === 'summary' || value === 'detailed'
+}
+
+/** Narrow a value to one of the two compaction history modes. */
+export function isDistillHistoryMode(value: unknown): value is DistillHistoryMode {
+  return value === 'transcript' || value === 'compacted'
 }
 
 /** Validate and parse `GET /api/dsh-session-distill/preview` query parameters. */
@@ -201,6 +217,8 @@ export function parsePreviewParams(url: URL): ValidationResult<DistillPreviewPar
   const locale = localeRaw === null ? undefined : cleanOptionalText(localeRaw, 32)
   const levelRaw = url.searchParams.get('level')
   if (levelRaw !== null && !isDistillLevel(levelRaw)) return fail('invalid-level')
+  const historyModeRaw = url.searchParams.get('historyMode')
+  if (historyModeRaw !== null && !isDistillHistoryMode(historyModeRaw)) return fail('invalid-history-mode')
   const turnRaw = url.searchParams.get('throughTurn')
   let throughTurn: number | undefined
   if (turnRaw !== null) {
@@ -215,6 +233,7 @@ export function parsePreviewParams(url: URL): ValidationResult<DistillPreviewPar
       ...(anchorMessageId === undefined ? {} : { anchorMessageId }),
       ...(locale === undefined ? {} : { locale }),
       ...(levelRaw === null ? {} : { level: levelRaw }),
+      ...(historyModeRaw === null ? {} : { historyMode: historyModeRaw }),
       ...(throughTurn === undefined ? {} : { throughTurn }),
     },
   }
