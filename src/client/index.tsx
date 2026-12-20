@@ -12,6 +12,7 @@
  */
 
 import { useEffect, useState } from 'react'
+import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
@@ -502,24 +503,25 @@ export function apply(ctx: Context): void {
     const workspace = props.useWorkspaces?.(s => s.items.find(item => item.sessionIds.includes(props.sessionId))?.workspaceId)
     if (isUnavailable(props.sessionId)) return null
     return (
-      <button
-        type="button"
-        className="dsh-session-distill-btn"
-        data-session-distill-trigger=""
-        aria-label={props.t('actionLabel')}
-        title={props.t('actionTooltip')}
-        onClick={event => {
-          const originRect = rectFromElement(event.currentTarget)
-          controller.open({
-            sessionId: props.sessionId,
-            ...(props.messageId === undefined ? {} : { anchorMessageId: props.messageId }),
-            ...(workspace === undefined ? {} : { workspaceId: workspace }),
-            ...(originRect === undefined ? {} : { originRect }),
-          })
-        }}
-      >
-        <DistillIcon />
-      </button>
+      <Tooltip label={props.t('actionTooltip')} side="bottom">
+        <button
+          type="button"
+          className="dsh-session-distill-btn"
+          data-session-distill-trigger=""
+          aria-label={props.t('actionLabel')}
+          onClick={event => {
+            const originRect = rectFromElement(event.currentTarget)
+            controller.open({
+              sessionId: props.sessionId,
+              ...(props.messageId === undefined ? {} : { anchorMessageId: props.messageId }),
+              ...(workspace === undefined ? {} : { workspaceId: workspace }),
+              ...(originRect === undefined ? {} : { originRect }),
+            })
+          }}
+        >
+          <DistillIcon />
+        </button>
+      </Tooltip>
     )
   }
 

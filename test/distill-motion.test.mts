@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import vm from 'node:vm'
 import * as React from 'react'
 import * as jsxRuntime from 'react/jsx-runtime'
+import { formatDistillPreviewSessionId } from '../lib/distill-protocol.js'
 
 const require = createRequire(import.meta.url)
 const TestRenderer = require('react-test-renderer') as {
@@ -157,6 +158,7 @@ async function mountClientHarness(options: HarnessOptions = {}) {
 
   return {
     styles,
+    Tooltip,
     get overlayQueries() { return overlayQueries },
     ActionButton: components.get('conversation.chat.assistant-actions')!,
     OverlayHost: components.get('shell.overlay')!,
@@ -370,4 +372,47 @@ test('invalid or out-of-bounds originRect falls back or clamps, and reduced moti
 
   await TestRenderer.act(async () => { reduced.dispatchWindowKey('Escape') })
   assert.equal(reducedRenderer.root.findAll(node => node.props?.['data-distill-stage'] === '').length, 0)
+})
+
+test('assistant action button uses native bottom Tooltip without raw title attribute', async t => {
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  const harness = await mountClientHarness()
+
+  const translate = (key: string) => `t:${key}`
+  let renderer!: ReturnType<typeof TestRenderer.create>
+  await TestRenderer.act(async () => {
+    renderer = TestRenderer.create(
+      React.createElement(harness.ActionButton, { sessionId: 'session-source', messageId: 'msg-1', t: translate }),
+    )
+  })
+  t.after(async () => {
+    await TestRenderer.act(async () => { renderer.unmount() })
+    harness.dispose()
+  })
+
+  const tooltips = renderer.root.findAll(node => node.type === harness.Tooltip)
+  assert.equal(tooltips.length, 1)
+  assert.equal(tooltips[0]!.props.label, 't:actionTooltip')
+  assert.equal(tooltips[0]!.props.side, 'bottom')
+
+  const trigger = renderer.root.find(node => node.props?.['data-session-distill-trigger'] === '')
+  assert.equal(trigger.props['aria-label'], 't:actionLabel')
+  assert.equal(trigger.props.title, undefined)
+
+  // Unavailable preview sessions render neither the Tooltip nor the button.
+  let previewRenderer!: ReturnType<typeof TestRenderer.create>
+  await TestRenderer.act(async () => {
+    previewRenderer = TestRenderer.create(
+      React.createElement(harness.ActionButton, {
+        sessionId: formatDistillPreviewSessionId(1),
+        messageId: 'msg-1',
+        t: translate,
+      }),
+    )
+  })
+  t.after(async () => {
+    await TestRenderer.act(async () => { previewRenderer.unmount() })
+  })
+  assert.equal(previewRenderer.root.findAll(node => node.type === harness.Tooltip).length, 0)
+  assert.equal(previewRenderer.root.findAll(node => node.props?.['data-session-distill-trigger'] === '').length, 0)
 })
