@@ -10,5 +10,7 @@
   and a native bottom control card.
 - Adds the **Distill** action beside Fork under completed assistant replies and the localized `/distill` slash command.
 - Emits strictly V4-valid native `Session` logs (protected `system/message` head, paired tool triples,
-  preserved bash `[exit code: N]` suffixes, normalized `todo/write`, inherited `cwd`/`agentPreset`/`model/selection`,
-  and workspace attachment) while leaving the source session untouched.
+  preserved bash `[exit code: N]` suffixes, normalized `todo/write` with clear support,
+  preserved `user/message` `source` semantics under Plan A tiering, chronological single-assistant-per-step ordering,
+  multimodal blocks with `image/offload` replay, matching `deliverables/presented`, durable session state
+  and `goal/change` continuation, and workspace attachment) while leaving the source session untouched.

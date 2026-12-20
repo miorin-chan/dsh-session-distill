@@ -46,17 +46,35 @@
 ### 三档结构化提取规则
 
 所有档位均保留源会话原样不动，在同一工作区创建全新的 V4 合法原生 `Session`（`session-<uuid>`），
-继承 `cwd`、`agentPreset` 与截至切点的最新 `model/selection`，
 并在第 1 轮第 1 步首节点放置空 `system/message` 以保留后续 `/compact` 的 `protectedHead`。
+提炼过程严格尊重 DSH 原生结构：
+
+- **上下文语义保留（方案 A）**：保留下来的 `user/message` 原样保留完整 `source` 元数据，
+  绝不改写为 `{ kind: 'user' }`（仅对遗留 V3 `plugin` 包装提升为 `plugin:<name>`）。
+  自动重建的环境快照与目录（`form: 'snapshot'`、`form: 'catalog'`、
+  baseline `agent-instructions` 及空 `retry`）在全三档剥离。
+  若某轮过滤后无任何输入消息但存在非环境快照输入（如仅由 `notice` 唤醒），则按原 `source` 保留首个唤醒触发器。
+- **轮内保序、多步与多模态**：按源轮次内真实因果顺序重建，每次在助手输出后出现新保留输入时切分因果段；
+  每个发射的 `assistant/message` 独占一个递增步骤（`step = 1, 2, ...`）以匹配原生 `ChatView` 的单步渲染约定。
+  保留 `user/message`、`assistant/message`、`tool/result` 中的多模态块（如 `image`）并重放 `image/offload` 标记；
+  保留工具对应的 `deliverables/presented`（重映射 `callId`），
+  并在 `assistant/message` 内容被改动时剥离失效的 `replayState`。
+- **会话状态延续**：截至切点继承最新 `agent-preset/selected`、`model/selection`、
+  `workspace-root/change`（含遗留 `working-directory/change` 提升）、有效 `plan/mode`、
+  `permission/preset`、`sandbox/mode`、`approval/policy` 与非空 `todo/write`（显式清空会覆盖旧待办），
+  并按原始时序完整保留 `goal/change` 事件链。
+  不携带传输层或运行时内部记录（`request/header`、`request/context`、`developer/message`、`assistant/attempt`、
+  `llm/retry*`、`hook/*`、`agent/inbox/spliced`、`compaction/*`、`command/*`）。
 
 | 档位 | 保留内容 | 舍弃或裁剪 |
 | --- | --- | --- |
-| 骨架（`outline`） | 用户消息（含附件引用与 `source` 元数据）、每轮最终回复（无回复时补单行状态注记）、最新 `todo/write` | 全部思考过程与全部工具调用 |
-| 摘要（`summary`，默认） | 用户消息、失败/异常工具的完整 V4 三元组（输出头尾裁剪至 2400 字符并保留 `\n[exit code: N]`）、常规工具的单行摘要、每轮最终回复、最新 `todo/write` | 思考过程与常规工具的冗长载荷 |
-| 详细（`detailed`） | 用户消息、裁剪后的思考过程（≤ 1200 字符）、全部已结清工具的 V4 三元组（常规输出 ≤ 2400 字符、异常输出 ≤ 6000 字符，`meta.lines` 上限 40 行，保留 `\n[exit code: N]`）、每轮最终回复、最新 `todo/write` | 仅裁剪超长输出与大段思考 |
+| 骨架（`outline`） | `user`、`goal`、`recall`（`session-reference`）、`relay`、`user-question-reply`、`user-approval`、`compact-checkpoint`；各段回复与媒体块（无回复时补单行注记）；非空最新 `todo/write` | 环境快照/目录、`instructions`、第三方扩展上下文、`notice`、全部思考过程与全部工具调用 |
+| 摘要（`summary`，默认） | 在骨架基础上保留非 baseline `instructions`（含 `skill-invocation`）及未知第三方上下文；失败/异常工具完整 V4 三元组（输出 ≤ 2400 字符，保留 `\n[exit code: N]`、多模态与对应交付物）、常规工具单行摘要 | 环境快照/目录、`notice`、思考过程与常规工具冗长载荷 |
+| 详细（`detailed`） | 在摘要基础上保留 `notice`、裁剪后的思考过程（每轮预算 ≤ 1200 字符）、全部已结清工具 V4 三元组（常规 ≤ 2400 字符、异常 ≤ 6000 字符，`meta.lines` ≤ 40 行，保留 `\n[exit code: N]`、多模态与对应交付物） | 环境快照/目录、超长输出与大段思考 |
 
 源会话若包含 `surfaceOp` 替换记录（如单节点 `tool/result` 裁剪或 `compact-checkpoint` 区间替换），
-提取引擎按 surface 折叠顺序读取有效节点，避免复活已被屏蔽的历史载荷。
+提取引擎按 surface 折叠顺序读取有效节点，避免复活已被屏蔽的历史载荷；若某轮全部消息均被后续压缩屏蔽，
+则跳过该幽灵轮次并保留其中的状态与 `goal/change` 记录。
 
 ### 边界与不做的事
 
@@ -73,6 +91,8 @@
 | --- | --- |
 | 整窗展开与原生渲染 | 点击 **提炼** 或执行 `/distill` 后从触发位置展开并精确覆盖整个会话窗口（左侧栏仍可见），中部由原生 `ChatView` 真实渲染各档位消息、失败退出码卡片与折叠摘要；临时预览会话不会泄漏到侧栏，关闭或确认后立即释放。 |
 | 三档单调性 | 对同一源会话与切点，估算 token 满足 `骨架 ≤ 摘要 ≤ 详细 ≤ 源会话`，且工具数与失败数统计准确。 |
+| 语义保真与上下文分层 | `<system-reminder>` 环境快照与目录不会出现在提炼结果或伪装为用户发言；保留的 `session-reference`、`skill-invocation`、`compact-checkpoint`、`relay`、`notice`、`user-question-reply` 等原样保留 `source` 并由原生 `ChatView` 按对应形态渲染。 |
+| 时序、多模态与状态延续 | 轮内中途插话与后续工具保持先后顺序且每步至多一条 `assistant/message`；多模态块与 `image/offload` 标记、对应工具的 `deliverables/presented`、最新 `workspace-root/change`/`plan/mode`/权限/待办（含清空）及完整 `goal/change` 链均正确延续至切点；被完全屏蔽的旧轮次不产生空轮。 |
 | V4 合法性与原生渲染 | 导出的新会话通过 V4 生命周期校验（工具三元组配对、`system/message` 头节点、`session/title` `messageSeqs: []`）；保留的失败命令正确渲染非零退出码卡片。 |
 | ACP 与普通会话通用 | 在托管中的 ACP 会话第 1 轮回复旁点击提炼，创建出的新原生会话保留失败命令与待办、移除冗长读取载荷且不含后续轮次；原 ACP 会话保持不变。 |
 | 新会话续聊 | 在提炼后的新会话发送下一轮消息时，发给模型的历史包含保留的用户消息、摘要与失败输出，不包含已舍弃的冗长工具载荷。 |

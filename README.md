@@ -10,13 +10,18 @@ V4-valid new session in the same workspace — deterministically, with zero LLM 
 - **Full-window native preview**: clicking **Distill** (or running `/distill`)
   smoothly expands a read-only native `ChatView` preview across the entire session window (keeping the sidebar visible),
   backed by an ephemeral in-memory `Session` that never touches disk or appears in the sidebar.
-- **Three structural tiers**: **Outline** (prompts, final replies, latest plan),
-  **Summary** (default; adds failing tools and a concise digest of routine tools),
-  and **Detailed** (trimmed reasoning and all settled tools with bounded outputs).
+- **Three structural tiers with native semantics**: **Outline** (core human/recall/relay/checkpoint turns,
+  replies, latest plan), **Summary** (default; adds non-baseline instructions,
+  custom plugin context, failing tools, and routine-tool digests), and **Detailed** (adds notices,
+  trimmed reasoning, and all settled tools with bounded outputs).
+  Auto-regenerated environment snapshots and catalogs are stripped across all tiers
+  while kept messages preserve their original `source`, chronological step order, multimodal blocks,
+  and `image/offload` markers.
 - **Live controls without flicker**: switch tiers, adjust the turn cutpoint, edit the new chat title inline
   in the header, and compare live token estimates inside a native bottom control card outside the previewed transcript.
-- **Source preserved**: the original session is never mutated, and the distilled session inherits `cwd`,
-  `agentPreset`, and the latest model selection in the same workspace.
+- **Source preserved**: the original session is never mutated; the distilled session carries forward `cwd`,
+  `agentPreset`, `model/selection`, `workspace-root/change`, `plan/mode`, permission state,
+  and the `goal/change` chain in the same workspace.
 
 ## Requirements
 

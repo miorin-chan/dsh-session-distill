@@ -29,7 +29,7 @@ export function isDistillPreviewSessionId(value: string): boolean {
 export const DISTILL_LEVELS = ['outline', 'summary', 'detailed'] as const
 export type DistillLevel = (typeof DISTILL_LEVELS)[number]
 
-export type DistillPreviewRole = 'user' | 'reasoning' | 'tool' | 'problem' | 'digest' | 'reply' | 'todo'
+export type DistillPreviewRole = 'user' | 'context' | 'reasoning' | 'tool' | 'problem' | 'digest' | 'reply' | 'todo'
 
 export interface DistillTurnPreviewItem {
   readonly role: DistillPreviewRole

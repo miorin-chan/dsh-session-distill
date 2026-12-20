@@ -1,25 +1,42 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  buildSessionHeader,
+  checkSessionLog,
+  SessionId,
+  type SessionEvent,
+} from '@deepseek-ai/dsh-session'
+import {
   analyzeSessionForDistill,
   buildDistilledSessionEvents,
   trimHeadTail,
+  type DistilledEventTuple,
   type RawSessionEvent,
 } from '../lib/distill-engine.js'
 
-/** Minimal strict V4 lifecycle checker mirroring assertV4LifecycleRelationships. */
-function assertV4Tuples(tuples: readonly (readonly [string, Record<string, unknown>, { readonly surfaceOp?: 'append' }?])[]) {
+/**
+ * Strict V4 lifecycle checker mirroring assertV4LifecycleRelationships plus
+ * DSH ChatView invariants (dense steps 1..N and at most one assistant/message per step)
+ * and real `@deepseek-ai/dsh-session` `checkSessionLog` validation.
+ */
+function assertV4Tuples(tuples: readonly DistilledEventTuple[]) {
   let turn: number | null = null
   let step: number | null = null
+  let nextTurn = 1
+  let nextStep = 1
   let sawSystemHead = false
   let surfaceCount = 0
+  let assistantCountInStep = 0
   const openTools = new Map<string, { name: string; arguments: string; started: boolean }>()
 
   for (const [type, data, meta] of tuples) {
     if (type === 'turn/start') {
       assert.equal(turn, null, 'nested turn/start')
-      turn = data.turn as number
+      assert.equal(data.turn, nextTurn, 'turn numbers must be dense 1..N')
+      turn = nextTurn
+      nextTurn += 1
       step = null
+      nextStep = 1
       continue
     }
     if (type === 'turn/end') {
@@ -32,7 +49,10 @@ function assertV4Tuples(tuples: readonly (readonly [string, Record<string, unkno
     if (type === 'step/start') {
       assert.equal(data.turn, turn)
       assert.equal(step, null, 'nested step/start')
-      step = data.step as number
+      assert.equal(data.step, nextStep, 'step numbers must be dense 1..S within each turn')
+      step = nextStep
+      nextStep += 1
+      assistantCountInStep = 0
       continue
     }
     if (type === 'step/end') {
@@ -62,6 +82,8 @@ function assertV4Tuples(tuples: readonly (readonly [string, Record<string, unkno
       assert.equal(meta?.surfaceOp, 'append')
       assert.equal(data.turn, turn)
       assert.equal(data.step, step)
+      assistantCountInStep += 1
+      assert.equal(assistantCountInStep, 1, `step ${turn}:${step} must emit at most one assistant/message`)
       const msg = data.message as { content: readonly Record<string, unknown>[] }
       for (const block of msg.content) {
         if (block.type === 'tool-call') {
@@ -89,11 +111,12 @@ function assertV4Tuples(tuples: readonly (readonly [string, Record<string, unkno
     }
     if (type === 'tool/result') {
       assert.equal(meta?.surfaceOp, 'append')
-      const msg = data.message as { toolCallId: string; isError: boolean; content: { type: string; text: string }[] }
+      const msg = data.message as { toolCallId: string; isError: boolean; content: { type: string; text?: string }[] }
       const pending = openTools.get(msg.toolCallId)
       assert.ok(pending, `tool/result ${msg.toolCallId} without prior advertisement`)
       assert.equal(pending.started, true)
       if (pending.name === 'bash') assert.equal(msg.isError, false, 'bash tool/result must keep isError: false')
+      if (data.error !== undefined) assert.equal(msg.isError, true, 'error metadata requires isError: true')
       openTools.delete(msg.toolCallId)
       surfaceCount += 1
       continue
@@ -108,6 +131,25 @@ function assertV4Tuples(tuples: readonly (readonly [string, Record<string, unkno
   assert.equal(sawSystemHead, true, 'surface node 0 must be system/message protectedHead')
   assert.equal(turn, null, 'unclosed turn at end')
   assert.equal(step, null, 'unclosed step at end')
+
+  const id = SessionId('session-00000000-0000-4000-8000-000000000001')
+  const now = Date.now()
+  const seed = tuples.map(([type, data, opts], seq) => ({
+    type,
+    seq,
+    time: now,
+    data,
+    ...(opts?.surfaceOp === undefined ? {} : { surfaceOp: opts.surfaceOp }),
+  })) as unknown as readonly SessionEvent[]
+  const checked = checkSessionLog(id, buildSessionHeader(id, { cwd: '/tmp' }), seed, undefined, 'snapshot')
+  assert.equal(checked.events.length, tuples.length)
+}
+
+function makeImageBlock(attachmentId: string) {
+  return {
+    type: 'image',
+    attachment: { attachmentId, mediaType: 'image/png', bytes: 128, width: 32, height: 32 },
+  }
 }
 
 function makeRichSourceEvents(): RawSessionEvent[] {
@@ -327,4 +369,347 @@ test('surfaceOp replacements are replayed so shadowed tool payloads are not resu
   const json = JSON.stringify(detailed.tuples)
   assert.ok(!json.includes('SHADOWED_SECRET_DUMP'))
   assert.ok(json.includes('PRUNED_SUMMARY'))
+})
+
+test('Plan A context tiering preserves native user/message sources and strips ephemeral snapshots', () => {
+  let seq = 0
+  const next = (e: Omit<RawSessionEvent, 'seq'>): RawSessionEvent => ({ ...e, seq: seq++ })
+  const events: RawSessionEvent[] = [
+    next({ type: 'turn/start', data: { turn: 1 } }),
+    next({ type: 'step/start', data: { turn: 1, step: 1 } }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-rt', role: 'user', source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'env', text: 'old' }] }, content: [{ type: 'text', text: '<system-reminder>RUNTIME_SNAPSHOT</system-reminder>' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-cat', role: 'user', source: { kind: 'skill-catalog', form: 'catalog', entries: [] }, content: [{ type: 'text', text: '<system-reminder>SKILL_CATALOG</system-reminder>' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-base', role: 'user', source: { kind: 'agent-instructions', form: 'instructions', baseline: true, changes: [] }, content: [{ type: 'text', text: 'BASELINE_INSTRUCTIONS' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-retry', role: 'user', source: { kind: 'retry' }, content: [] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Real human prompt' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-ref', role: 'user', source: { kind: 'session-reference', form: 'recall', references: [{ sessionId: 's0', label: 'Ref Chat' }] }, content: [{ type: 'text', text: 'RECALL_BODY' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-relay', role: 'user', source: { kind: 'agent-message', form: 'relay', senderSessionId: 'sub-1' }, content: [{ type: 'text', text: 'RELAY_BODY' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-ckpt', role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'cmp-1' }, content: [{ type: 'text', text: 'CHECKPOINT_BODY' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-q', role: 'user', source: { kind: 'user-question-reply' }, content: [{ type: 'text', text: 'QUESTION_REPLY_BODY' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-skill', role: 'user', source: { kind: 'skill-invocation', name: 'my-skill', form: 'instructions' }, content: [{ type: 'text', text: 'SKILL_INVOCATION_BODY' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-inst', role: 'user', source: { kind: 'agent-instructions', form: 'instructions', changes: [{ path: 'sub/AGENTS.md' }] }, content: [{ type: 'text', text: 'SUBDIR_INSTRUCTIONS' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-custom', role: 'user', source: { kind: 'my-plugin-context', extra: 42 }, content: [{ type: 'text', text: 'CUSTOM_PLUGIN_BODY' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-v3', role: 'user', source: { kind: 'plugin', plugin: 'legacy-ext' }, content: [{ type: 'text', text: 'LEGACY_PLUGIN_BODY' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'ctx-notice', role: 'user', source: { kind: 'plan-mode', form: 'notice', summary: 'Entered plan mode' }, content: [{ type: 'text', text: 'PLAN_MODE_NOTICE' }] },
+    }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: { turn: 1, step: 1, message: { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'Acknowledged.' }] } },
+    }),
+    next({ type: 'step/end', data: { turn: 1, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+
+    // Turn 2 is woken solely by a notice: wake-trigger fallback preserves the real source.
+    next({ type: 'turn/start', data: { turn: 2 } }),
+    next({ type: 'step/start', data: { turn: 2, step: 1 } }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 't2-notice', role: 'user', source: { kind: 'subagent-settled', form: 'notice', summary: 'Worker finished' }, content: [{ type: 'text', text: 'WORKER_NOTICE' }] },
+    }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: { turn: 2, step: 1, message: { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'Handled worker result.' }] } },
+    }),
+    next({ type: 'step/end', data: { turn: 2, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }),
+  ]
+
+  const sourcesByTier = (level: 'outline' | 'summary' | 'detailed') => {
+    const res = buildDistilledSessionEvents(events, { level, throughTurn: 2, title: `PlanA ${level}` })
+    assertV4Tuples(res.tuples)
+    const userMsgs = res.tuples.filter(([type]) => type === 'user/message').map(([, d]) => d)
+    const json = JSON.stringify(res.tuples)
+    assert.ok(!json.includes('RUNTIME_SNAPSHOT'))
+    assert.ok(!json.includes('SKILL_CATALOG'))
+    assert.ok(!json.includes('BASELINE_INSTRUCTIONS'))
+    assert.ok(!userMsgs.some(m => (m.source as { kind: string }).kind === 'plugin'))
+    return { userMsgs, json }
+  }
+
+  const outline = sourcesByTier('outline')
+  assert.deepEqual(
+    outline.userMsgs.map(m => (m.source as { kind: string }).kind),
+    ['user', 'session-reference', 'agent-message', 'compact-checkpoint', 'user-question-reply', 'subagent-settled'],
+  )
+  assert.ok(!outline.json.includes('SKILL_INVOCATION_BODY'))
+  assert.ok(!outline.json.includes('SUBDIR_INSTRUCTIONS'))
+  assert.ok(!outline.json.includes('CUSTOM_PLUGIN_BODY'))
+  assert.ok(!outline.json.includes('PLAN_MODE_NOTICE'))
+
+  const summary = sourcesByTier('summary')
+  assert.deepEqual(
+    summary.userMsgs.map(m => (m.source as { kind: string }).kind),
+    [
+      'user', 'session-reference', 'agent-message', 'compact-checkpoint', 'user-question-reply',
+      'skill-invocation', 'agent-instructions', 'my-plugin-context', 'plugin:legacy-ext', 'subagent-settled',
+    ],
+  )
+  assert.deepEqual(
+    (summary.userMsgs.find(m => (m.source as { kind: string }).kind === 'my-plugin-context')!.source),
+    { kind: 'my-plugin-context', extra: 42 },
+  )
+  assert.ok(!summary.json.includes('PLAN_MODE_NOTICE'))
+
+  const detailed = sourcesByTier('detailed')
+  assert.deepEqual(
+    detailed.userMsgs.map(m => (m.source as { kind: string }).kind),
+    [
+      'user', 'session-reference', 'agent-message', 'compact-checkpoint', 'user-question-reply',
+      'skill-invocation', 'agent-instructions', 'my-plugin-context', 'plugin:legacy-ext', 'plan-mode', 'subagent-settled',
+    ],
+  )
+
+  const preview = analyzeSessionForDistill(events, { sessionId: 's', cwd: '/tmp' })
+  assert.equal(preview.turns[0]!.promptExcerpt, 'Real human prompt')
+  assert.equal(preview.turns[1]!.promptExcerpt, 'WORKER_NOTICE')
+})
+
+test('chronological multi-step causality, replayState hygiene, media blocks, image/offload, and deliverables are preserved', () => {
+  let seq = 0
+  const next = (e: Omit<RawSessionEvent, 'seq'>): RawSessionEvent => ({ ...e, seq: seq++ })
+  const events: RawSessionEvent[] = [
+    next({ type: 'turn/start', data: { turn: 1 } }),
+    next({ type: 'step/start', data: { turn: 1, step: 1 } }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Inspect chart' }, makeImageBlock('img-user')] },
+    }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 1,
+        message: {
+          id: 'a1', role: 'assistant',
+          source: { kind: 'model', provider: 'p', model: 'm', replayState: { opaque: 'sig-1' } },
+          content: [
+            { type: 'text', text: 'Reading spec first.' },
+            { type: 'tool-call', id: 'c-ok1', name: 'read', arguments: '{"file_path":"/spec.md"}' },
+          ],
+        },
+      },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c-ok1', name: 'read', arguments: '{"file_path":"/spec.md"}' } }),
+    next({
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 1, step: 1, message: { id: 'tr-ok1', role: 'tool', source: { kind: 'tool', callId: 'c-ok1' }, toolCallId: 'c-ok1', isError: false, content: [{ type: 'text', text: 'SPEC' }] } },
+    }),
+    next({
+      type: 'deliverables/presented',
+      data: { turn: 1, callId: 'c-ok1', files: [{ path: '/spec.md', title: 'Spec' }] },
+    }),
+    // Mid-turn user-question-reply creates a new causal segment.
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u-reply', role: 'user', source: { kind: 'user-question-reply' }, content: [{ type: 'text', text: 'Yes, run check.' }] },
+    }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 2,
+        message: {
+          id: 'a2', role: 'assistant',
+          source: { kind: 'model', provider: 'p', model: 'm', replayState: { opaque: 'sig-2' } },
+          content: [
+            makeImageBlock('img-asst'),
+            { type: 'tool-call', id: 'c-fail', name: 'bash', arguments: '{"command":"npm test"}' },
+          ],
+        },
+      },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 2, callId: 'c-fail', name: 'bash', arguments: '{"command":"npm test"}' } }),
+    next({
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 1, step: 2, message: { id: 'tr-fail', role: 'tool', source: { kind: 'tool', callId: 'c-fail' }, toolCallId: 'c-fail', isError: false, content: [{ type: 'text', text: 'Boom\n[exit code: 1]' }, makeImageBlock('img-tool')] } },
+    }),
+    next({
+      type: 'deliverables/presented',
+      data: { turn: 1, callId: 'c-fail', files: [{ path: '/report.txt', title: 'Report' }] },
+    }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 3,
+        message: {
+          id: 'a3', role: 'assistant',
+          source: { kind: 'model', provider: 'p', model: 'm', replayState: { opaque: 'sig-3' } },
+          content: [{ type: 'tool-call', id: 'c-ok2', name: 'read', arguments: '{"file_path":"/log.txt"}' }],
+        },
+      },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 3, callId: 'c-ok2', name: 'read', arguments: '{"file_path":"/log.txt"}' } }),
+    next({
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 1, step: 3, message: { id: 'tr-ok2', role: 'tool', source: { kind: 'tool', callId: 'c-ok2' }, toolCallId: 'c-ok2', isError: false, content: [{ type: 'text', text: 'LOG' }] } },
+    }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 4,
+        message: {
+          id: 'a4', role: 'assistant',
+          source: { kind: 'model', provider: 'p', model: 'm', replayState: { opaque: 'sig-final' } },
+          content: [{ type: 'text', text: 'FINAL_ANSWER' }],
+        },
+      },
+    }),
+    next({ type: 'image/offload', data: { targets: [{ seq: 2, imageIndexes: [0] }, { seq: 10, imageIndexes: [0] }] } }),
+    next({ type: 'step/end', data: { turn: 1, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+  ]
+
+  const summary = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 1, title: 'Multi-step', locale: 'en' })
+  assertV4Tuples(summary.tuples)
+  const order = summary.tuples
+    .filter(([type]) => type === 'user/message' || type === 'assistant/message' || type === 'deliverables/presented')
+    .map(([type, data]) => {
+      if (type === 'user/message') return `u:${(data.source as { kind: string }).kind}`
+      if (type === 'deliverables/presented') return `del:${data.callId}`
+      const msg = data.message as { content: { type: string; text?: string }[] }
+      const text = msg.content.filter(b => b.type === 'text').map(b => b.text).join(' ')
+      const hasImg = msg.content.some(b => b.type === 'image')
+      return `a:${hasImg ? 'img+' : ''}${text.slice(0, 18)}`
+    })
+  const replyIdx = order.indexOf('u:user-question-reply')
+  const failDeliverableIdx = order.findIndex(item => item.startsWith('del:distill-t1-'))
+  assert.ok(order.indexOf('u:user') < replyIdx, 'initial user must precede mid-turn reply')
+  assert.ok(replyIdx < failDeliverableIdx, 'mid-turn reply must precede subsequent problem tool')
+  assert.ok(failDeliverableIdx < order.length - 1, 'problem tool must precede final answer')
+  assert.equal(summary.tuples.filter(([t]) => t === 'deliverables/presented').length, 1, 'only kept tool deliverable survives summary')
+
+  // Offloaded images on user/message and tool/result must carry offloaded: true.
+  const userImg = (summary.tuples.find(([t, d]) => t === 'user/message' && (d.source as { kind: string }).kind === 'user')![1].content as Record<string, unknown>[]).find(b => b.type === 'image')!
+  assert.equal(userImg.offloaded, true)
+  const toolImg = ((summary.tuples.find(([t]) => t === 'tool/result')![1].message as { content: Record<string, unknown>[] }).content).find(b => b.type === 'image')!
+  assert.equal(toolImg.offloaded, true)
+
+  // Assistant source replayState is stripped when blocks are modified, preserved when untouched.
+  const detailed = buildDistilledSessionEvents(events, { level: 'detailed', throughTurn: 1, title: 'Detailed' })
+  assertV4Tuples(detailed.tuples)
+  assert.equal(detailed.tuples.filter(([t]) => t === 'deliverables/presented').length, 2)
+  const detailedAssistants = detailed.tuples.filter(([t]) => t === 'assistant/message').map(([, d]) => d.message as { source: Record<string, unknown>; content: Record<string, unknown>[] })
+  assert.equal(detailedAssistants[0]!.source.replayState, undefined, 'remapped tool-call assistant strips replayState')
+  assert.deepEqual(detailedAssistants.at(-1)!.source.replayState, { opaque: 'sig-final' }, 'untouched final assistant keeps replayState')
+})
+
+test('session state events, chronological goal/change chain, todo clearing, and shadowed turns behave faithfully', () => {
+  let seq = 0
+  const next = (e: Omit<RawSessionEvent, 'seq'>): RawSessionEvent => ({ ...e, seq: seq++ })
+  const goalCreated = {
+    kind: 'goal/change', version: 1, operation: 'create',
+    goal: { id: 'g1', revision: 1, phase: 'active', objective: 'Ship fix', maxGoalRounds: 3 },
+    roundsStarted: 0, createdAt: 100, updatedAt: 100,
+  }
+  const goalCompleted = {
+    kind: 'goal/change', version: 1, operation: 'complete',
+    goal: { id: 'g1', revision: 2, phase: 'complete', objective: 'Ship fix', maxGoalRounds: 3 },
+    roundsStarted: 1, createdAt: 100, updatedAt: 200,
+  }
+  const events: RawSessionEvent[] = [
+    next({ type: 'goal/change', data: goalCreated }),
+    // Turn 1 will be completely shadowed by compaction checkpoint in Turn 2.
+    next({ type: 'turn/start', data: { turn: 1 } }),
+    next({ type: 'step/start', data: { turn: 1, step: 1 } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'shadow-u', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'GHOST_PROMPT' }] } }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'shadow-a', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'GHOST_REPLY' }] } } }),
+    next({ type: 'step/end', data: { turn: 1, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+
+    next({ type: 'turn/start', data: { turn: 2 } }),
+    next({ type: 'step/start', data: { turn: 2, step: 1 } }),
+    next({
+      type: 'user/message', surfaceOp: { op: 'replace', startSeq: 3, endSeq: 4 }, sourceEventSeqs: [3, 4],
+      data: { id: 'cmp-1', role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'COMPACT_SUMMARY' }] },
+    }),
+    next({ type: 'agent-preset/selected', data: { agentPreset: 'architect' } }),
+    next({ type: 'workspace-root/change', data: { cwd: '/repo/sub' } }),
+    next({ type: 'plan/mode', data: { active: true } }),
+    next({ type: 'permission/preset', data: { preset: 'workspace-write' } }),
+    next({ type: 'sandbox/mode', data: { mode: 'workspace-write', source: 'delegation' } }),
+    next({ type: 'approval/policy', data: { policy: 'ask' } }),
+    next({ type: 'todo/write', data: { todos: [{ content: 'Step A', status: 'in_progress' }] } }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'g-u1', role: 'user', source: { kind: 'goal', goalId: 'g1', revision: 1, round: 1 }, content: [{ type: 'text', text: 'Goal round 1' }] },
+    }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 2, step: 1, message: { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'Working.' }] } } }),
+    next({ type: 'goal/change', data: goalCompleted }),
+    next({ type: 'step/end', data: { turn: 2, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }),
+
+    // Turn 3 clears todos and disables plan mode.
+    next({ type: 'turn/start', data: { turn: 3 } }),
+    next({ type: 'step/start', data: { turn: 3, step: 1 } }),
+    next({ type: 'plan/mode', data: { active: false } }),
+    next({ type: 'todo/write', data: { todos: [] } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u3', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'All done?' }] } }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 3, step: 1, message: { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'Yes.' }] } } }),
+    next({ type: 'step/end', data: { turn: 3, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } }),
+  ]
+
+  const atTurn1 = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 1, title: 'Cut 1' })
+  assertV4Tuples(atTurn1.tuples)
+  const json1 = JSON.stringify(atTurn1.tuples)
+  assert.ok(!json1.includes('GHOST_PROMPT'), 'shadowed turn must not emit ghost turn')
+  assert.ok(json1.includes('COMPACT_SUMMARY'))
+  assert.ok(atTurn1.tuples.some(([t, d]) => t === 'agent-preset/selected' && d.agentPreset === 'architect'))
+  assert.ok(atTurn1.tuples.some(([t, d]) => t === 'workspace-root/change' && d.cwd === '/repo/sub'))
+  assert.ok(atTurn1.tuples.some(([t, d]) => t === 'plan/mode' && d.active === true))
+  assert.ok(atTurn1.tuples.some(([t, d]) => t === 'permission/preset' && d.preset === 'workspace-write'))
+  assert.ok(atTurn1.tuples.some(([t, d]) => t === 'sandbox/mode' && d.mode === 'workspace-write' && !('source' in d)))
+  assert.ok(atTurn1.tuples.some(([t, d]) => t === 'approval/policy' && d.policy === 'ask'))
+  assert.ok(atTurn1.tuples.some(([t]) => t === 'todo/write'))
+  const goalEventSeqs = atTurn1.tuples
+    .map(([t, d], idx) => ({ t, d, idx }))
+    .filter(x => x.t === 'goal/change' || (x.t === 'user/message' && (x.d.source as { kind: string }).kind === 'goal'))
+  assert.deepEqual(
+    goalEventSeqs.map(x => x.t === 'goal/change' ? `goal:${x.d.operation}` : `round:${(x.d.source as { round: number }).round}`),
+    ['goal:create', 'round:1', 'goal:complete'],
+  )
+
+  const atTurn2 = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 2, title: 'Cut 2' })
+  assertV4Tuples(atTurn2.tuples)
+  assert.equal(atTurn2.tuples.some(([t]) => t === 'plan/mode'), false, 'cleared plan/mode must not be emitted')
+  assert.equal(atTurn2.tuples.some(([t]) => t === 'todo/write'), false, 'cleared todos must not resurrect earlier list')
 })
