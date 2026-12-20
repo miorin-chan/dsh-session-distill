@@ -15,5 +15,5 @@
 - `src/client/locales.ts` — 八语界面文案。
 - `src/client/commands.ts` — `/distill` 客户端动作命令注册。
 - `src/client/controls.ts` — 嵌入式原生预览视图的只读事件拦截与允许控件规则。
-- `src/client/distill-stage.tsx` — 覆盖会话窗口的容器变形动效舞台、原生 `ChatView` 挂载与底部控制卡片。
+- `src/client/distill-stage.tsx` — 覆盖会话窗口的平滑缩放预览舞台、原生 `ChatView` 挂载与底部控制卡片。
 - `src/client/index.tsx` — `conversation.chat.assistant-actions` 按钮、命令、`shell.overlay` 宿主与样式注册。

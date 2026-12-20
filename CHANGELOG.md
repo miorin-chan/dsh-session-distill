@@ -4,7 +4,7 @@
 
 - Initial release: deterministic, LLM-free `DSH Session → DSH Session` distillation across **Outline**,
   **Summary**, and **Detailed** tiers with turn cutpoint selection and live token-savings preview.
-- Replaces the compact modal list with a full-session-window container-morph transition powered
+- Replaces the compact modal list with a full-session-window smooth scale transition powered
   by an ephemeral in-memory `Session` (`origin: 'side'`, bounded 8-slot pool) rendered
   through DSH's native `SessionProvider` and embedded `ChatView`, paired with an inline-editable header title
   and a native bottom control card.
