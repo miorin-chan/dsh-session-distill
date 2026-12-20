@@ -39,16 +39,31 @@ import { isDistillPreviewSessionId } from './modal-helpers.js'
 const ASSISTANT_ACTIONS_SLOT = 'conversation.chat.assistant-actions'
 const OVERLAY_SLOT = 'shell.overlay'
 
-function DistillIcon() {
+/**
+ * Distill session icon.
+ * Shares its lower-right shrunk Fork geometry and >= 2px upper-left clearance
+ * with `@miorin/dsh-session-mention`, replacing the opening quotes with a
+ * solid beveled funnel so both "start a new session" actions read as a pair.
+ */
+function DistillIcon({ size, className }: { readonly size?: number; readonly className?: string } = {}) {
   return (
-    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      className={className}
+      fill="none"
+      aria-hidden="true"
+    >
       <path
-        d="M2.5 3.25h11L9.25 7.9v3.6l-2.5 1.25V7.9L2.5 3.25Z"
-        stroke="currentColor"
-        strokeWidth="1.25"
-        strokeLinejoin="round"
+        fill="currentColor"
+        d="M.7 1.25c0-.25.2-.45.45-.45h6.3c.25 0 .45.2.45.45 0 .12-.05.24-.14.32L5.05 4.2v2.05a.3.3 0 0 1-.18.27l-.95.43a.25.25 0 0 1-.37-.23V4.2L.84 1.57A.45.45 0 0 1 .7 1.25Z"
       />
-      <path d="M5 5.25h6" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" />
+      <g stroke="currentColor" strokeLinecap="round">
+        <path d="M3.5 9.5H8q1.1 0 2.1-1l2.2-2.1M8 9.5q1.1 0 2.1 1l2.2 2.1" />
+        <circle cx="13.25" cy="5.5" r="1.35" />
+        <circle cx="13.25" cy="13.5" r="1.35" />
+      </g>
     </svg>
   )
 }
