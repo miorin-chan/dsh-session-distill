@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { buildSessionHeader, checkSessionLog, SessionId, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
 import {
   createDistillHostHandlers,
   DISTILL_CREATE_PATH,
   DISTILL_PREVIEW_PATH,
   DISTILL_PREVIEW_SESSION_PATH,
+  type DistilledSeedEvent,
 } from '../lib/distill-host.js'
 import {
   formatDistillPreviewSessionId,
@@ -39,14 +41,32 @@ interface FakeMemoryData {
   readonly writable: boolean
   readonly seq: number
   readonly isEmpty: boolean
+  snapshotEvents(): readonly unknown[]
   append(batch: readonly unknown[]): void
   fork(): Promise<never>
 }
 
+function assertValidSeedLog(
+  id: string,
+  header: SessionHeader,
+  events: readonly unknown[],
+): void {
+  assert.ok(events.length > 0, 'seed events must be non-empty')
+  const checked = checkSessionLog(
+    SessionId(id),
+    header,
+    events as readonly SessionEvent[],
+    undefined,
+    'snapshot',
+  )
+  assert.equal(checked.events.length, events.length)
+}
+
 function makeFakeDeps(sessions: Map<string, { header: Record<string, unknown>; events: unknown[]; agentPreset?: string }>) {
-  const created: { id: string; meta: Record<string, unknown>; events: unknown[]; steps: string[] }[] = []
-  const previews = new Map<string, { header: Record<string, unknown>; events: unknown[]; detached: boolean; data: FakeMemoryData }>()
+  const created: { id: string; meta: Record<string, unknown>; seed: readonly DistilledSeedEvent[]; steps: string[] }[] = []
+  const previews = new Map<string, { header: Record<string, unknown>; events: readonly unknown[]; detached: boolean; data: FakeMemoryData }>()
   const previewDetaches: string[] = []
+  const liveAppends: string[] = []
   const attached: { workspaceId: string; sessionId: string }[] = []
   const resolved: string[] = []
   const stateCalls: { key: string; headerId: string }[] = []
@@ -69,8 +89,12 @@ function makeFakeDeps(sessions: Map<string, { header: Record<string, unknown>; e
       },
     },
     sessionData: {
-      async create(sessionId: string, meta: Record<string, unknown>) {
-        const record = { id: sessionId, meta, events: [] as unknown[], steps: ['create'] }
+      async create(
+        sessionId: string,
+        meta: Record<string, unknown>,
+        options?: { readonly seed?: readonly DistilledSeedEvent[] },
+      ) {
+        const record = { id: sessionId, meta, seed: options?.seed ?? [], steps: ['create'] }
         created.push(record)
         return {
           async flush() { record.steps.push('data.flush') },
@@ -92,13 +116,13 @@ function makeFakeDeps(sessions: Map<string, { header: Record<string, unknown>; e
         const maybeMem = data as Partial<FakeMemoryData> & { header?: Record<string, unknown> }
         if (maybeMem.header && maybeMem.writable === true) {
           const id = String(maybeMem.header.id)
-          const record = { header: maybeMem.header, events: [] as unknown[], detached: false, data: maybeMem as FakeMemoryData }
+          const events = maybeMem.snapshotEvents?.() ?? []
+          const record = { header: maybeMem.header, events, detached: false, data: maybeMem as FakeMemoryData }
           previews.set(id, record)
           return {
             id,
-            append(batch: readonly unknown[]) {
-              record.events.push(...batch)
-              maybeMem.append?.(batch)
+            append() {
+              liveAppends.push(id)
               return []
             },
           }
@@ -107,8 +131,8 @@ function makeFakeDeps(sessions: Map<string, { header: Record<string, unknown>; e
         record.steps.push('prepare')
         return {
           id: record.id,
-          append(batch: readonly unknown[]) {
-            record.events.push(...batch)
+          append() {
+            liveAppends.push(record.id)
             return []
           },
         }
@@ -129,7 +153,6 @@ function makeFakeDeps(sessions: Map<string, { header: Record<string, unknown>; e
           created.at(-1)!.steps.push('announce')
         }
       },
-      async flush() { created.at(-1)!.steps.push('sessions.flush') },
     },
     workspaceRegistry: {
       get(id: string) {
@@ -146,14 +169,14 @@ function makeFakeDeps(sessions: Map<string, { header: Record<string, unknown>; e
     },
     signal: new AbortController().signal,
   }
-  return { deps, created, previews, previewDetaches, attached, resolved, stateCalls }
+  return { deps, created, previews, previewDetaches, liveAppends, attached, resolved, stateCalls }
 }
 
 test('preview mounts an ephemeral in-memory side session and create releases it while persisting only the real session', async () => {
   const store = new Map([
     ['session-ok', { header: { id: 'session-ok', cwd: '/repo', origin: 'user' }, events: makeSourceEvents(), agentPreset: 'standard' }],
   ])
-  const { deps, created, previews, previewDetaches, attached, resolved, stateCalls } = makeFakeDeps(store)
+  const { deps, created, previews, previewDetaches, liveAppends, attached, resolved, stateCalls } = makeFakeDeps(store)
   const { handlePreview, handleCreate, isPreviewSession, disposePreviews } = createDistillHostHandlers(deps)
 
   const previewRes = await handlePreview(new Request(`http://localhost${DISTILL_PREVIEW_PATH}?sessionId=session-ok&anchorMessageId=a1&locale=zh&level=outline&throughTurn=1`))
@@ -192,6 +215,9 @@ test('preview mounts an ephemeral in-memory side session and create releases it 
   assert.equal(previewRecord.detached, false)
   assert.equal(previewRecord.data.seq, previewRecord.events.length)
   assert.equal(previewRecord.data.isEmpty, false)
+  assert.equal(Object.isFrozen(previewRecord.events[0]), true)
+  assertValidSeedLog(preview.previewSessionId, previewRecord.header as unknown as SessionHeader, previewRecord.events)
+  assert.deepEqual(liveAppends, [], 'preview must seed before prepare instead of calling live append')
   await assert.rejects(() => previewRecord.data.fork())
   // Verify getState delegates with the read-only view.
   const withGetState = previewRecord.data as unknown as { getState(key: string): unknown }
@@ -217,11 +243,79 @@ test('preview mounts an ephemeral in-memory side session and create releases it 
   assert.equal(isDistillPreviewSessionId(body.sessionId), false)
   assert.equal(created.length, 1)
   assert.deepEqual(created[0]!.meta, { cwd: '/repo', agentPreset: 'standard' })
-  assert.deepEqual(created[0]!.steps, ['create', 'prepare', 'data.flush', 'enter', 'announce', 'sessions.flush', 'data.close', 'detach'])
+  assertValidSeedLog(body.sessionId, buildSessionHeader(SessionId(body.sessionId), created[0]!.meta), created[0]!.seed)
+  assert.deepEqual(created[0]!.steps, ['create', 'prepare', 'data.flush', 'data.close'])
+  assert.deepEqual(liveAppends, [], 'create must seed before prepare instead of calling live append')
   assert.deepEqual(attached, [{ workspaceId: 'ws-1', sessionId: body.sessionId }])
   assert.deepEqual(resolved, [body.sessionId])
   assert.deepEqual(previewDetaches, [preview.previewSessionId])
   disposePreviews()
+})
+
+test('preview-session condition updates never invoke live append, and rollback cleans up failed announce/flush', async () => {
+  const store = new Map([
+    ['session-ok', { header: { id: 'session-ok', cwd: '/repo', origin: 'user' }, events: makeSourceEvents() }],
+  ])
+  const { deps, previews, previewDetaches, liveAppends, created, attached, resolved } = makeFakeDeps(store)
+  const { handlePreviewSession, disposePreviews } = createDistillHostHandlers(deps)
+
+  for (const level of ['outline', 'summary', 'detailed'] as const) {
+    const res = await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'update', sessionId: 'session-ok', level, throughTurn: 1 }),
+    }))
+    assert.equal(res.status, 200)
+    const { previewSessionId } = await res.json() as { ok: true; previewSessionId: string }
+    const entry = previews.get(previewSessionId)!
+    assertValidSeedLog(previewSessionId, entry.header as unknown as SessionHeader, entry.events)
+  }
+  assert.deepEqual(liveAppends, [])
+  disposePreviews()
+
+  // Failed announce during preview mount must detach once without retaining the slot in the pool.
+  const detachesBefore = previewDetaches.length
+  const failingPreview = createDistillHostHandlers({
+    ...deps,
+    sessions: { ...deps.sessions, announce() { throw new Error('announce vetoed') } },
+  })
+  const failedPreviewRes = await failingPreview.handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'update', sessionId: 'session-ok', level: 'summary', throughTurn: 1 }),
+  }))
+  assert.equal(failedPreviewRes.status, 500)
+  assert.equal(previewDetaches.length, detachesBefore + 1)
+  assert.equal(previews.get(previewDetaches.at(-1)!)?.detached, true)
+  failingPreview.disposePreviews()
+  assert.equal(previewDetaches.length, detachesBefore + 1, 'failed mount must not remain in active pool')
+
+  // Failed flush during create must still close data without workspace or agent side effects.
+  const failingCreate = createDistillHostHandlers({
+    ...deps,
+    sessionData: {
+      ...deps.sessionData,
+      async create(sessionId, meta, options) {
+        const handle = await deps.sessionData.create(sessionId, meta, options)
+        return {
+          ...handle,
+          async flush() {
+            await handle.flush()
+            throw new Error('disk full')
+          },
+        }
+      },
+    },
+  })
+  const failedCreateRes = await failingCreate.handleCreate(new Request(`http://localhost${DISTILL_CREATE_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'session-ok', level: 'summary', throughTurn: 1, title: 'Fail' }),
+  }))
+  assert.equal(failedCreateRes.status, 500)
+  assert.deepEqual(created.at(-1)!.steps, ['create', 'prepare', 'data.flush', 'data.close'])
+  assert.deepEqual(attached, [])
+  assert.deepEqual(resolved, [])
 })
 
 test('preview-session swaps, releases, enforces 8-slot LRU eviction, and disposes remaining sessions', async () => {

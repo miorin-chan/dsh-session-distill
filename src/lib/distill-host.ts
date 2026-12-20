@@ -20,6 +20,7 @@ import type { SessionObservation, SessionObservationOptions } from '@deepseek-ai
 import {
   analyzeSessionForDistill,
   buildDistilledSessionEvents,
+  type DistilledEventTuple,
   type RawSessionEvent,
 } from './distill-engine.js'
 import {
@@ -42,6 +43,14 @@ const MAX_ACTIVE_PREVIEWS = 8
 const PRIMARY_POOL_SLOTS = 8
 const MAX_POOL_SLOT = 0xFFFF
 
+export interface DistilledSeedEvent {
+  readonly type: string
+  readonly seq: number
+  readonly time: number
+  readonly data: Record<string, unknown>
+  readonly surfaceOp?: 'append'
+}
+
 export interface NativeSessionDataHandle {
   flush(): Promise<void>
   close(): Promise<void>
@@ -49,7 +58,6 @@ export interface NativeSessionDataHandle {
 
 export interface NativeSessionLike {
   readonly id: string
-  append(events: readonly unknown[]): readonly unknown[]
 }
 
 export interface WorkspaceLike {
@@ -64,7 +72,11 @@ export interface DistillHostDeps {
     observeSession(sessionId: SessionId, options?: SessionObservationOptions): Promise<SessionObservation>
   }
   readonly sessionData: {
-    create(sessionId: string, meta: { readonly cwd: string; readonly agentPreset?: string }): Promise<NativeSessionDataHandle>
+    create(
+      sessionId: string,
+      meta: { readonly cwd: string; readonly agentPreset?: string },
+      options?: { readonly seed?: readonly DistilledSeedEvent[] },
+    ): Promise<NativeSessionDataHandle>
     getState?(data: unknown, key: string): unknown
     getStates?(data: unknown, keys?: unknown): unknown
   }
@@ -73,7 +85,6 @@ export interface DistillHostDeps {
     prepare(data: NativeSessionDataHandle, options: { readonly mode: 'create' }): NativeSessionLike
     enter(session: NativeSessionLike): () => void
     announce(session: NativeSessionLike): void
-    flush(session: NativeSessionLike): Promise<void>
   }
   readonly workspaceRegistry?: {
     get?(id: string): WorkspaceLike | undefined
@@ -96,6 +107,27 @@ interface EphemeralPreviewHeader {
   readonly agentPreset?: string
 }
 
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value
+  Object.freeze(value)
+  for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child)
+  return value
+}
+
+/** Materialize contiguous, deeply frozen V4 seed events so `prepare` replays them without publishing `session/event`. */
+function buildSeedEvents(
+  tuples: readonly DistilledEventTuple[],
+  time: number,
+): readonly DistilledSeedEvent[] {
+  return tuples.map(([type, data, opts], seq) => deepFreeze({
+    type,
+    seq,
+    time,
+    data,
+    ...(opts?.surfaceOp === undefined ? {} : { surfaceOp: opts.surfaceOp }),
+  }))
+}
+
 /**
  * Self-contained writable in-memory `SessionData` matching DSH v4 `Session.fromData`
  * without introducing any runtime `@deepseek-ai/*` dependency.
@@ -103,8 +135,9 @@ interface EphemeralPreviewHeader {
 function createMemorySessionData(
   header: EphemeralPreviewHeader,
   sessionDataService: DistillHostDeps['sessionData'],
+  seed: readonly DistilledSeedEvent[],
 ): NativeSessionDataHandle {
-  const events: unknown[] = []
+  const events: unknown[] = [...seed]
   let eventsSnapshot: readonly unknown[] | undefined
   const slice = (fromSeq = 0, toSeqExclusive = events.length): readonly unknown[] => {
     if (fromSeq === 0 && toSeqExclusive === events.length) {
@@ -199,7 +232,7 @@ function createPreviewSessionPool(deps: DistillHostDeps) {
     readonly sourceSessionId: string
     readonly cwd: string
     readonly agentPreset?: string
-    readonly tuples: readonly unknown[]
+    readonly tuples: readonly DistilledEventTuple[]
   }): string => {
     while (active.size >= MAX_ACTIVE_PREVIEWS) {
       const oldest = active.keys().next().value
@@ -218,24 +251,22 @@ function createPreviewSessionPool(deps: DistillHostDeps) {
       isSeeded: false,
       ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
     })
-    const memoryData = createMemorySessionData(header, deps.sessionData)
+    const memoryData = createMemorySessionData(header, deps.sessionData, buildSeedEvents(input.tuples, createdAt))
     const session = deps.sessions.prepare(memoryData, { mode: 'create' })
     const detach = deps.sessions.enter(session)
-    let entered = true
     try {
       deps.sessions.announce(session)
-      session.append(input.tuples)
-      active.set(id, {
-        sessionId: id,
-        sourceSessionId: input.sourceSessionId,
-        detach,
-        createdAt,
-      })
-      entered = false
-      return id
-    } finally {
-      if (entered) detach()
+    } catch (error) {
+      detach()
+      throw error
     }
+    active.set(id, {
+      sessionId: id,
+      sourceSessionId: input.sourceSessionId,
+      detach,
+      createdAt,
+    })
+    return id
   }
 
   const isPreviewSession = (sessionId: string): boolean =>
@@ -474,26 +505,17 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
         cwd,
         ...(agentPreset === undefined ? {} : { agentPreset }),
       }
-      const data = await deps.sessionData.create(newSessionId, meta)
-      let detach: (() => void) | undefined
-      let closed = false
+      const data = await deps.sessionData.create(newSessionId, meta, {
+        seed: buildSeedEvents(built.tuples, Date.now()),
+      })
       try {
-        const session = deps.sessions.prepare(data, { mode: 'create' })
+        deps.sessions.prepare(data, { mode: 'create' })
         await data.flush()
-        detach = deps.sessions.enter(session)
-        deps.sessions.announce(session)
-        session.append(built.tuples)
-        await deps.sessions.flush(session)
-        await data.close()
-        closed = true
-        detach()
-        detach = undefined
-      } finally {
-        if (!closed) {
-          await data.close().catch(() => {})
-        }
-        detach?.()
+      } catch (error) {
+        await data.close().catch(() => {})
+        throw error
       }
+      await data.close()
 
       if (workspace !== undefined) {
         await workspace.attachSession(newSessionId)
