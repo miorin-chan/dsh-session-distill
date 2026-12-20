@@ -1,0 +1,4 @@
+# Host exposes read-only preview and deterministic create routes; Client adds the reply button and /distill command.
+- insert:
+    - id: dsh-session-distill
+      name: '@miorin/dsh-session-distill'

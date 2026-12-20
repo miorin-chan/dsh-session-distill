@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Destilar sessão",
+    "description": "Destila uma conversa até qualquer turno concluído em um novo chat estruturado no mesmo espaço de trabalho em três níveis de detalhe.",
+    "detail": "docs/DETAIL.pt.md"
+  }
+}

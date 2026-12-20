@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session distill",
+    "description": "Distill a conversation up to any completed turn into a structured new chat in the same workspace, leaving the original untouched.",
+    "detail": "docs/DETAIL.en.md"
+  }
+}

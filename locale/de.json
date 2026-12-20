@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Sitzung destillieren",
+    "description": "Destilliert eine Unterhaltung bis zu einer abgeschlossenen Runde in drei Detailstufen in einen neuen strukturierten Chat im selben Arbeitsbereich.",
+    "detail": "docs/DETAIL.de.md"
+  }
+}
