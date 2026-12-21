@@ -97,7 +97,7 @@ interface ExtractedInputMessage {
   readonly text: string
 }
 
-interface ExtractedPtcDispatch {
+interface PtcDispatch {
   readonly rootCallId: string
   readonly parentCallId: string
   readonly subCallId: string
@@ -107,8 +107,8 @@ interface ExtractedPtcDispatch {
   readonly problem: boolean
   readonly interactive: boolean
   readonly content: readonly Record<string, unknown>[]
-  readonly rawMeta?: unknown
-  readonly rawError?: Record<string, unknown>
+  readonly meta?: unknown
+  readonly error?: Record<string, unknown>
 }
 
 interface ExtractedTool {
@@ -123,7 +123,7 @@ interface ExtractedTool {
   readonly resultText: string
   readonly resultBlocks: readonly Record<string, unknown>[]
   readonly presentedFiles?: readonly Record<string, unknown>[]
-  readonly ptcDispatches?: readonly ExtractedPtcDispatch[]
+  readonly ptcDispatches?: readonly PtcDispatch[]
   readonly label: string
 }
 
@@ -160,21 +160,7 @@ interface SettledTurn {
   readonly sourceTokens: number
 }
 
-interface PlannedPtcDispatch {
-  readonly sourceSubCallId: string
-  readonly rootCallId: string
-  readonly parentCallId: string
-  readonly subCallId: string
-  readonly name: string
-  readonly arguments: unknown
-  readonly isError: boolean
-  readonly content: readonly Record<string, unknown>[]
-  readonly meta?: unknown
-  readonly error?: Record<string, unknown>
-}
-
 interface PlannedTool {
-  readonly sourceCallId: string
   readonly callId: string
   readonly name: string
   readonly arguments: string
@@ -183,7 +169,7 @@ interface PlannedTool {
   readonly isError: boolean
   readonly blocks: readonly Record<string, unknown>[]
   readonly presentedFiles?: readonly Record<string, unknown>[]
-  readonly ptcDispatches?: readonly PlannedPtcDispatch[]
+  readonly ptcDispatches?: readonly PtcDispatch[]
 }
 
 type LeadingItem =
@@ -238,6 +224,18 @@ export interface BuildDistilledResult {
   readonly foldedTools: number
   readonly droppedTools: number
   readonly keptProblems: number
+}
+
+export interface PreviewAndBuildOptions extends AnalyzeOptions {
+  readonly level?: DistillLevel
+  readonly throughTurn?: number
+}
+
+export interface PreviewAndBuildResult {
+  readonly preview: DistillPreviewResponse
+  readonly built?: BuildDistilledResult
+  readonly previewLevel?: DistillLevel
+  readonly previewThroughTurn?: number
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -301,6 +299,38 @@ function parseExitCode(text: string): number | undefined {
   if (!match) return undefined
   const code = Number(match[1])
   return Number.isSafeInteger(code) ? code : undefined
+}
+
+function isProblemToolResult(
+  isError: boolean,
+  rawError: Record<string, unknown> | undefined,
+  resultText: string,
+): boolean {
+  const exitCode = parseExitCode(resultText)
+  return isError || rawError !== undefined || (exitCode !== undefined && exitCode !== 0)
+}
+
+function estimatePtcInteractiveTokens(dispatches: readonly PtcDispatch[] | undefined): number {
+  if (dispatches === undefined) return 0
+  let total = 0
+  for (const sub of dispatches) {
+    if (!sub.interactive) continue
+    const args = typeof sub.arguments === 'string' ? sub.arguments : JSON.stringify(sub.arguments ?? {})
+    total += 8 + estimateTextTokens(sub.name) + estimateTextTokens(args) + estimateBlocksTokens(sub.content)
+  }
+  return total
+}
+
+function allocUniqueId(preferred: string | undefined, used: Set<string>, fallbackPrefix: string): string {
+  if (preferred !== undefined && preferred !== '' && !used.has(preferred)) {
+    used.add(preferred)
+    return preferred
+  }
+  let seq = 1
+  while (used.has(`${fallbackPrefix}-${seq}`)) seq += 1
+  const id = `${fallbackPrefix}-${seq}`
+  used.add(id)
+  return id
 }
 
 /**
@@ -468,56 +498,33 @@ function boundToolMeta(
 function isReplaceSurfaceOp(
   op: unknown,
 ): op is { readonly op: 'replace'; readonly startSeq: number; readonly endSeq: number } {
-  return isRecord(op)
-    && op.op === 'replace'
-    && typeof op.startSeq === 'number'
-    && typeof op.endSeq === 'number'
+  return isRecord(op) && op.op === 'replace' && typeof op.startSeq === 'number' && typeof op.endSeq === 'number'
 }
 
-function isCompactionReplacementEvent(event: RawSessionEvent): boolean {
-  return event.type === 'user/message'
-    && isReplaceSurfaceOp(event.surfaceOp)
-    && isRecord(event.data?.source)
-    && event.data.source.kind === 'compact-checkpoint'
-}
-
-function detectHasCompaction(events: readonly RawSessionEvent[]): boolean {
-  return events.some(isCompactionReplacementEvent)
-}
-
-/**
- * Resolve active surface seqs according to `historyMode`:
- * - `transcript` (default): keep all append-origin events and apply only single-node
- *   `tool/result` pruning replacements, ignoring multi-turn compaction replacements so
- *   earlier user prompts and interactions remain intact.
- * - `compacted`: replay all `surfaceOp` replacements so `compact-checkpoint` folds
- *   shadowed pre-compaction turns.
- */
-function selectActiveSurfaceSeqs(
+function resolveSurface(
   events: readonly RawSessionEvent[],
   historyMode: DistillHistoryMode,
-): Set<number> {
-  if (historyMode === 'compacted') {
-    const surface: number[] = []
-    for (const event of events) {
-      if (event.surfaceOp === 'append') {
-        surface.push(event.seq)
-      } else if (isReplaceSurfaceOp(event.surfaceOp)) {
-        const start = surface.indexOf(event.surfaceOp.startSeq)
-        const end = surface.indexOf(event.surfaceOp.endSeq)
-        if (start >= 0 && end >= start) surface.splice(start, end - start + 1, event.seq)
-      }
-    }
-    return new Set(surface)
-  }
-
+): { readonly surfaceSeqs: Set<number>; readonly hasCompaction: boolean } {
+  let hasCompaction = false
+  const surface: number[] = []
   const active = new Set<number>()
+
   for (const event of events) {
     if (event.surfaceOp === 'append') {
-      active.add(event.seq)
+      if (historyMode === 'compacted') surface.push(event.seq)
+      else active.add(event.seq)
+      continue
+    }
+    if (!isReplaceSurfaceOp(event.surfaceOp)) continue
+    if (event.type === 'user/message' && isRecord(event.data?.source) && event.data.source.kind === 'compact-checkpoint') {
+      hasCompaction = true
+    }
+    if (historyMode === 'compacted') {
+      const start = surface.indexOf(event.surfaceOp.startSeq)
+      const end = surface.indexOf(event.surfaceOp.endSeq)
+      if (start >= 0 && end >= start) surface.splice(start, end - start + 1, event.seq)
     } else if (
       event.type === 'tool/result'
-      && isReplaceSurfaceOp(event.surfaceOp)
       && event.surfaceOp.startSeq === event.surfaceOp.endSeq
       && active.has(event.surfaceOp.startSeq)
     ) {
@@ -525,7 +532,31 @@ function selectActiveSurfaceSeqs(
       active.add(event.seq)
     }
   }
-  return active
+
+  if (historyMode !== 'compacted') return { surfaceSeqs: active, hasCompaction }
+  for (const seq of surface) active.add(seq)
+
+  // Rescue the opening human prompt of any surviving turn shadowed by mid-turn compaction.
+  let inTurn = false
+  let hasActive = false
+  let hasHuman = false
+  let firstHumanSeq: number | undefined
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      inTurn = true; hasActive = false; hasHuman = false; firstHumanSeq = undefined
+    } else if (event.type === 'turn/end') {
+      if (inTurn && hasActive && !hasHuman && firstHumanSeq !== undefined) active.add(firstHumanSeq)
+      inTurn = false
+    } else if (inTurn) {
+      const isHuman = event.type === 'user/message' && (!isRecord(event.data?.source) || event.data.source.kind === 'user')
+      if (isHuman && event.surfaceOp === 'append' && firstHumanSeq === undefined) firstHumanSeq = event.seq
+      if ((event.type === 'user/message' || event.type === 'assistant/message') && active.has(event.seq)) {
+        hasActive = true
+        if (isHuman) hasHuman = true
+      }
+    }
+  }
+  return { surfaceSeqs: active, hasCompaction }
 }
 
 function applyOffloadedImages(
@@ -616,15 +647,8 @@ function preIndexEvents(events: readonly RawSessionEvent[], surfaceSeqs: Readonl
   const toolCalls = new Map<string, { readonly name: string; readonly arguments: string }>()
   const toolResults = new Map<string, { readonly seq: number; readonly data: Record<string, unknown>; readonly message: Record<string, unknown> }>()
   const deliverables = new Map<string, readonly Record<string, unknown>[]>()
-  const ptcStarts = new Map<string, {
-    readonly rootCallId: string
-    readonly parentCallId: string
-    readonly subCallId: string
-    readonly name: string
-    readonly arguments: unknown
-    settled: boolean
-  }>()
-  const ptcDispatchesByRoot = new Map<string, ExtractedPtcDispatch[]>()
+  const ptcStarts = new Map<string, Pick<PtcDispatch, 'rootCallId' | 'parentCallId' | 'subCallId' | 'name' | 'arguments'> | null>()
+  const ptcDispatchesByRoot = new Map<string, PtcDispatch[]>()
   let inTurn = false
 
   for (const event of events) {
@@ -660,58 +684,42 @@ function preIndexEvents(events: readonly RawSessionEvent[], surfaceSeqs: Readonl
     } else if (event.type === 'deliverables/presented' && typeof data.callId === 'string' && Array.isArray(data.files)) {
       deliverables.set(data.callId, data.files.filter(isRecord))
     } else if (
-      event.type === 'tool/ptc-dispatch-start'
+      (event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch')
       && nonEmptyString(data.rootCallId)
       && nonEmptyString(data.parentCallId)
       && nonEmptyString(data.subCallId)
       && nonEmptyString(data.name)
     ) {
-      if (!ptcStarts.has(data.subCallId)) {
-        ptcStarts.set(data.subCallId, {
-          rootCallId: data.rootCallId,
-          parentCallId: data.parentCallId,
-          subCallId: data.subCallId,
-          name: data.name,
-          arguments: data.arguments === undefined ? {} : data.arguments,
-          settled: false,
-        })
+      if (event.type === 'tool/ptc-dispatch-start') {
+        if (!ptcStarts.has(data.subCallId)) {
+          ptcStarts.set(data.subCallId, {
+            rootCallId: data.rootCallId,
+            parentCallId: data.parentCallId,
+            subCallId: data.subCallId,
+            name: data.name,
+            arguments: data.arguments === undefined ? {} : data.arguments,
+          })
+        }
+        continue
       }
-    } else if (
-      event.type === 'tool/ptc-dispatch'
-      && nonEmptyString(data.rootCallId)
-      && nonEmptyString(data.parentCallId)
-      && nonEmptyString(data.subCallId)
-      && nonEmptyString(data.name)
-    ) {
       const start = ptcStarts.get(data.subCallId)
-      if (
-        start === undefined
-        || start.settled
-        || start.rootCallId !== data.rootCallId
-        || start.parentCallId !== data.parentCallId
-        || start.name !== data.name
-      ) continue
-      start.settled = true
+      if (!start || start.rootCallId !== data.rootCallId || start.parentCallId !== data.parentCallId || start.name !== data.name) {
+        continue
+      }
+      ptcStarts.set(data.subCallId, null)
       const content = Array.isArray(data.content) ? data.content.filter(isRecord) : []
       const isError = data.isError === true
       const rawError = isRecord(data.error) ? data.error : undefined
-      const resultText = textOfBlocks(content)
-      const exitCode = parseExitCode(resultText)
-      const problem = isError || rawError !== undefined || (exitCode !== undefined && exitCode !== 0)
       let list = ptcDispatchesByRoot.get(start.rootCallId)
       if (list === undefined) ptcDispatchesByRoot.set(start.rootCallId, (list = []))
       list.push({
-        rootCallId: start.rootCallId,
-        parentCallId: start.parentCallId,
-        subCallId: start.subCallId,
-        name: start.name,
-        arguments: start.arguments,
+        ...start,
         isError,
-        problem,
+        problem: isProblemToolResult(isError, rawError, textOfBlocks(content)),
         interactive: INTERACTIVE_TOOLS.has(start.name),
         content,
-        ...('meta' in data && data.meta !== undefined ? { rawMeta: data.meta } : {}),
-        ...(rawError === undefined ? {} : { rawError }),
+        ...('meta' in data && data.meta !== undefined ? { meta: data.meta } : {}),
+        ...(rawError === undefined ? {} : { error: rawError }),
       })
     }
   }
@@ -737,14 +745,13 @@ function extractInputMessage(
 function analyzeEvents(
   events: readonly RawSessionEvent[],
   options: {
-    readonly anchorMessageId?: string
-    readonly historyMode?: DistillHistoryMode
-    readonly locale?: string
+    readonly anchorMessageId?: string | undefined
+    readonly historyMode?: DistillHistoryMode | undefined
+    readonly locale?: string | undefined
   } = {},
 ) {
   const historyMode: DistillHistoryMode = options.historyMode ?? 'transcript'
-  const hasCompaction = detectHasCompaction(events)
-  const surfaceSeqs = selectActiveSurfaceSeqs(events, historyMode)
+  const { surfaceSeqs, hasCompaction } = resolveSurface(events, historyMode)
   const index = preIndexEvents(events, surfaceSeqs)
   const sessionState = {
     events: new Map<string, Record<string, unknown>>(),
@@ -762,8 +769,6 @@ function analyzeEvents(
     readonly inputs: ExtractedInputMessage[]
     readonly assistants: ExtractedAssistant[]
     readonly turnMessageIds: string[]
-    readonly idleCheckpoints: ExtractedInputMessage[]
-    readonly shadowedHumanInputs: { readonly id?: string; readonly input: ExtractedInputMessage }[]
     readonly actionCardDecisions: Record<string, unknown>[]
     hasPlanWrite: boolean
     sourceTokens: number
@@ -815,8 +820,6 @@ function analyzeEvents(
           inputs: [],
           assistants: [],
           turnMessageIds: [],
-          idleCheckpoints: pendingIdleCheckpoints.splice(0),
-          shadowedHumanInputs: [],
           actionCardDecisions: [],
           hasPlanWrite: false,
           sourceTokens: 0,
@@ -831,30 +834,18 @@ function analyzeEvents(
       const finished = active
       active = undefined
       if (finished.inputs.length === 0 && finished.assistants.length === 0) {
-        // Preserve chronological goal/change records and idle checkpoints even when a turn is fully shadowed.
+        // Preserve chronological goal/change records even when a turn is fully shadowed.
         for (const entry of finished.entries) {
           if (entry.kind === 'goal-change') pushOrphanGoal(entry.data)
         }
-        if (finished.idleCheckpoints.length > 0) {
-          pendingIdleCheckpoints.unshift(...finished.idleCheckpoints)
-        }
         continue
       }
-      if (historyMode === 'compacted') {
-        if (finished.idleCheckpoints.length > 0) {
-          finished.entries.unshift(...finished.idleCheckpoints.map(input => ({ kind: 'input' as const, input })))
-          finished.inputs.unshift(...finished.idleCheckpoints)
-          for (const checkpoint of finished.idleCheckpoints) {
-            finished.sourceTokens += estimateBlocksTokens(checkpoint.content)
-          }
-        }
-        if (!finished.inputs.some(input => input.source.kind === 'user') && finished.shadowedHumanInputs.length > 0) {
-          // Rescue the turn's opening human prompt when mid-turn auto-compaction shadowed it.
-          const opening = finished.shadowedHumanInputs[0]!
-          finished.entries.unshift({ kind: 'input', input: opening.input })
-          finished.inputs.unshift(opening.input)
-          if (opening.id !== undefined) finished.turnMessageIds.unshift(opening.id)
-          finished.sourceTokens += estimateBlocksTokens(opening.input.content)
+      if (historyMode === 'compacted' && pendingIdleCheckpoints.length > 0) {
+        const idle = pendingIdleCheckpoints.splice(0)
+        finished.entries.unshift(...idle.map(input => ({ kind: 'input' as const, input })))
+        finished.inputs.unshift(...idle)
+        for (const checkpoint of idle) {
+          finished.sourceTokens += estimateBlocksTokens(checkpoint.content)
         }
       }
       const humanInput = finished.inputs.find(input => input.source.kind === 'user' && input.text !== '')
@@ -887,22 +878,12 @@ function analyzeEvents(
       }
       continue
     }
-    if (event.type === 'user/message') {
-      if (surfaceSeqs.has(event.seq)) {
-        const input = extractInputMessage(event, data, index.offloadedImages)
-        if (typeof data.id === 'string') active.turnMessageIds.push(data.id)
-        active.inputs.push(input)
-        active.entries.push({ kind: 'input', input })
-        active.sourceTokens += estimateBlocksTokens(input.content)
-      } else if (historyMode === 'compacted' && event.surfaceOp === 'append') {
-        const input = extractInputMessage(event, data, index.offloadedImages)
-        if (input.source.kind === 'user') {
-          active.shadowedHumanInputs.push({
-            ...(typeof data.id === 'string' ? { id: data.id } : {}),
-            input,
-          })
-        }
-      }
+    if (event.type === 'user/message' && surfaceSeqs.has(event.seq)) {
+      const input = extractInputMessage(event, data, index.offloadedImages)
+      if (typeof data.id === 'string') active.turnMessageIds.push(data.id)
+      active.inputs.push(input)
+      active.entries.push({ kind: 'input', input })
+      active.sourceTokens += estimateBlocksTokens(input.content)
     } else if (event.type === 'assistant/message' && surfaceSeqs.has(event.seq)) {
       const message = isRecord(data.message) ? data.message : undefined
       if (message === undefined) continue
@@ -929,20 +910,13 @@ function analyzeEvents(
           const resultBlocks = applyOffloadedImages(rawBlocks, index.offloadedImages.get(res.seq))
           active.sourceTokens += estimateBlocksTokens(resultBlocks)
           const resultText = textOfBlocks(resultBlocks)
-          const exitCode = parseExitCode(resultText)
           const isError = res.message.isError === true
           const rawError = isRecord(res.data.error) ? res.data.error : undefined
-          const problem = isError || rawError !== undefined || (exitCode !== undefined && exitCode !== 0)
+          const problem = isProblemToolResult(isError, rawError, resultText)
           const interactive = INTERACTIVE_TOOLS.has(call.name)
           const presentedFiles = index.deliverables.get(callId)
           const ptcDispatches = index.ptcDispatchesByRoot.get(callId)
-          if (ptcDispatches !== undefined) {
-            for (const sub of ptcDispatches) {
-              if (!sub.interactive) continue
-              const subArgs = typeof sub.arguments === 'string' ? sub.arguments : JSON.stringify(sub.arguments ?? {})
-              active.sourceTokens += 8 + estimateTextTokens(sub.name) + estimateTextTokens(subArgs) + estimateBlocksTokens(sub.content)
-            }
-          }
+          active.sourceTokens += estimatePtcInteractiveTokens(ptcDispatches)
           active.toolCount += 1
           if (problem) active.problemToolCount += 1
           tools.push({
@@ -982,10 +956,7 @@ function analyzeEvents(
   }
 
   if (historyMode === 'compacted' && pendingIdleCheckpoints.length > 0) {
-    let checkpointTokens = 0
-    for (const checkpoint of pendingIdleCheckpoints) {
-      checkpointTokens += estimateBlocksTokens(checkpoint.content)
-    }
+    const checkpointTokens = pendingIdleCheckpoints.reduce((sum, item) => sum + estimateBlocksTokens(item.content), 0)
     turns.push({
       turn: turns.length + 1,
       endedReason: { kind: 'completed' },
@@ -993,10 +964,7 @@ function analyzeEvents(
       entries: pendingIdleCheckpoints.map(input => ({ kind: 'input' as const, input })),
       trailingGoalChanges: [],
       actionCardDecisions: [],
-      promptExcerpt: singleLineExcerpt(
-        pendingIdleCheckpoints[0]!.text || formatCompactionExcerpt(options.locale),
-        100,
-      ),
+      promptExcerpt: singleLineExcerpt(pendingIdleCheckpoints[0]!.text || formatCompactionExcerpt(options.locale), 100),
       hasFinalReply: false,
       toolCount: 0,
       problemToolCount: 0,
@@ -1039,15 +1007,32 @@ function buildTrimmedBlocks(
   })
 }
 
-function promotePtcDispatch(sub: ExtractedPtcDispatch): ExtractedTool {
+function boundToolPayload(
+  level: DistillLevel,
+  spec: { readonly name: string; readonly interactive: boolean; readonly problem: boolean },
+  blocks: readonly Record<string, unknown>[],
+  rawMeta: unknown,
+  resultText?: string,
+): { readonly blocks: readonly Record<string, unknown>[]; readonly meta: unknown } {
+  if (spec.interactive) return { blocks, meta: rawMeta }
+  const maxChars = spec.problem
+    ? (level === 'summary' ? PROBLEM_TOOL_MAX_CHARS_SUMMARY : PROBLEM_TOOL_MAX_CHARS_DETAILED)
+    : ROUTINE_TOOL_MAX_CHARS
+  return {
+    blocks: buildTrimmedBlocks(blocks, resultText ?? textOfBlocks(blocks), maxChars, spec.name === 'bash'),
+    meta: isRecord(rawMeta) ? boundToolMeta(spec.name, rawMeta, maxChars) : rawMeta,
+  }
+}
+
+function promotePtcDispatch(sub: PtcDispatch): ExtractedTool {
   const args = typeof sub.arguments === 'string' ? sub.arguments : JSON.stringify(sub.arguments ?? {})
   const resultText = textOfBlocks(sub.content)
   return {
     callId: sub.subCallId,
     name: sub.name,
     arguments: args,
-    ...(isRecord(sub.rawMeta) ? { rawMeta: sub.rawMeta } : {}),
-    ...(sub.rawError === undefined ? {} : { rawError: sub.rawError }),
+    ...(isRecord(sub.meta) ? { rawMeta: sub.meta } : {}),
+    ...(sub.error === undefined ? {} : { rawError: sub.error }),
     isError: sub.isError,
     problem: sub.problem,
     interactive: sub.interactive,
@@ -1055,6 +1040,20 @@ function promotePtcDispatch(sub: ExtractedPtcDispatch): ExtractedTool {
     resultBlocks: sub.content,
     label: toolLabelOf(sub.name, args),
   }
+}
+
+function fallbackNoteText(
+  leading: readonly LeadingItem[],
+  hasAssistants: boolean,
+  endedReasonLabel: string,
+  locale: string | undefined,
+): string {
+  const pureCompaction = !hasAssistants
+    && leading.some(item => item.kind === 'input' && item.input.source.kind === 'compact-checkpoint')
+    && leading.every(item => item.kind !== 'input' || item.input.source.kind === 'compact-checkpoint')
+  return pureCompaction
+    ? formatCompactionCarriedNote(locale)
+    : formatNoReplyNote(endedReasonLabel, locale)
 }
 
 function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string | undefined): PlannedTurn {
@@ -1118,64 +1117,35 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
   let foldedTools = 0
   let droppedTools = 0
   let keptProblems = 0
-  let nextToolSeq = 1
   let remainingReasoningChars = REASONING_MAX_CHARS
 
   const planTool = (tool: ExtractedTool): PlannedTool => {
     keptTools += 1
     if (tool.problem) keptProblems += 1
-    const maxChars = tool.problem
-      ? (level === 'summary' ? PROBLEM_TOOL_MAX_CHARS_SUMMARY : PROBLEM_TOOL_MAX_CHARS_DETAILED)
-      : ROUTINE_TOOL_MAX_CHARS
-    const callId = `distill-t${turn.turn}-${nextToolSeq++}`
-    // Interactive tools (user Q&A / plan review) must never be truncated or JSON-broken.
-    const blocks = tool.interactive
-      ? tool.resultBlocks
-      : buildTrimmedBlocks(tool.resultBlocks, tool.resultText, maxChars, tool.name === 'bash')
-    const meta = tool.interactive ? tool.rawMeta : boundToolMeta(tool.name, tool.rawMeta, maxChars)
+    const bounded = boundToolPayload(level, tool, tool.resultBlocks, tool.rawMeta, tool.resultText)
+    const meta = isRecord(bounded.meta) ? bounded.meta : undefined
     const isError = tool.name === 'bash' ? false : tool.isError
-    let ptcDispatches: PlannedPtcDispatch[] | undefined
-    if (tool.ptcDispatches !== undefined && tool.ptcDispatches.length > 0) {
-      const subIdMap = new Map<string, string>()
-      ptcDispatches = tool.ptcDispatches.map((sub, idx) => {
-        const subCallId = `${callId}:ptc:${idx + 1}`
-        subIdMap.set(sub.subCallId, subCallId)
-        const parentCallId = sub.parentCallId === tool.callId
-          ? callId
-          : (subIdMap.get(sub.parentCallId) ?? callId)
-        const subMax = sub.problem
-          ? (level === 'summary' ? PROBLEM_TOOL_MAX_CHARS_SUMMARY : PROBLEM_TOOL_MAX_CHARS_DETAILED)
-          : ROUTINE_TOOL_MAX_CHARS
-        const subContent = sub.interactive
-          ? sub.content
-          : buildTrimmedBlocks(sub.content, textOfBlocks(sub.content), subMax, sub.name === 'bash')
-        const subMeta = sub.interactive
-          ? sub.rawMeta
-          : (isRecord(sub.rawMeta) ? boundToolMeta(sub.name, sub.rawMeta, subMax) : sub.rawMeta)
+    const ptcDispatches = tool.ptcDispatches === undefined || tool.ptcDispatches.length === 0
+      ? undefined
+      : tool.ptcDispatches.map(sub => {
+        const subBounded = boundToolPayload(level, sub, sub.content, sub.meta)
         return {
-          sourceSubCallId: sub.subCallId,
-          rootCallId: callId,
-          parentCallId,
-          subCallId,
-          name: sub.name,
-          arguments: sub.arguments,
-          isError: sub.isError,
-          content: subContent,
-          ...(subMeta === undefined ? {} : { meta: subMeta }),
-          ...(!sub.isError || sub.rawError === undefined ? {} : { error: sub.rawError }),
+          ...sub,
+          content: subBounded.blocks,
+          ...(subBounded.meta === undefined ? {} : { meta: subBounded.meta }),
+          ...(!sub.isError || sub.error === undefined ? {} : { error: sub.error }),
         }
       })
-    }
-    tokens += 8 + estimateTextTokens(tool.name) + estimateTextTokens(tool.arguments) + estimateBlocksTokens(blocks)
+    tokens += 8 + estimateTextTokens(tool.name) + estimateTextTokens(tool.arguments)
+      + estimateBlocksTokens(bounded.blocks) + estimatePtcInteractiveTokens(ptcDispatches)
     return {
-      sourceCallId: tool.callId,
-      callId,
+      callId: tool.callId,
       name: tool.name,
       arguments: tool.arguments,
       ...(meta === undefined ? {} : { meta }),
       ...(!isError || tool.rawError === undefined ? {} : { error: tool.rawError }),
       isError,
-      blocks,
+      blocks: bounded.blocks,
       ...(tool.presentedFiles === undefined ? {} : { presentedFiles: tool.presentedFiles }),
       ...(ptcDispatches === undefined ? {} : { ptcDispatches }),
     }
@@ -1295,9 +1265,6 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
       }
       const tail = trailingAssistantTail(segment.assistants.slice(lastEmittedIdx + 1))
       const hasClosing = pendingRoutine.length > 0 || pendingMedia.length > 0 || tail.texts.length > 0
-      const isPureCompactionTurn = segment.assistants.length === 0
-        && segment.leading.some(item => item.kind === 'input' && item.input.source.kind === 'compact-checkpoint')
-        && segment.leading.every(item => item.kind !== 'input' || item.input.source.kind === 'compact-checkpoint')
       const needNote = isFinalSegment && !hasClosing
       if (hasClosing || needNote) {
         const blocks: Record<string, unknown>[] = [...pendingMedia]
@@ -1307,9 +1274,7 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
         else if (needNote) {
           blocks.push({
             type: 'text',
-            text: isPureCompactionTurn
-              ? formatCompactionCarriedNote(locale)
-              : formatNoReplyNote(turn.endedReasonLabel, locale),
+            text: fallbackNoteText(segment.leading, segment.assistants.length > 0, turn.endedReasonLabel, locale),
           })
         }
         tokens += estimateBlocksTokens(blocks)
@@ -1326,92 +1291,73 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
       }
     }
 
-    if (segmentSteps.length === 0) {
+    if (segmentSteps.length === 0 && !isFinalSegment) {
       const leading = takeLeading()
-      if (isFinalSegment) {
-        const isPureCompactionTurn = segment.assistants.length === 0
-          && leading.some(item => item.kind === 'input' && item.input.source.kind === 'compact-checkpoint')
-          && leading.every(item => item.kind !== 'input' || item.input.source.kind === 'compact-checkpoint')
-        const blocks: Record<string, unknown>[] = [{
-          type: 'text',
-          text: isPureCompactionTurn
-            ? formatCompactionCarriedNote(locale)
-            : formatNoReplyNote(turn.endedReasonLabel, locale),
-        }]
-        tokens += estimateBlocksTokens(blocks)
-        steps.push({
-          leading,
-          assistant: {
-            blocks,
-            source: assistantSourceOf(segment.assistants.at(-1)?.source, level, true),
-            sourceMessageIds: [],
-          },
-          tools: [],
-          goalChangesAfter: segment.trailingGoalChanges,
-        })
-      } else if (leading.length > 0 || segment.trailingGoalChanges.length > 0) {
+      if (leading.length > 0 || segment.trailingGoalChanges.length > 0) {
         steps.push({ leading, tools: [], goalChangesAfter: segment.trailingGoalChanges })
       }
-    } else {
-      if (segment.trailingGoalChanges.length > 0) {
-        const last = segmentSteps[segmentSteps.length - 1]!
-        segmentSteps[segmentSteps.length - 1] = { ...last, goalChangesAfter: [...last.goalChangesAfter, ...segment.trailingGoalChanges] }
-      }
-      steps.push(...segmentSteps)
+      continue
     }
+    if (segmentSteps.length === 0) {
+      const leading = takeLeading()
+      const blocks: Record<string, unknown>[] = [{
+        type: 'text',
+        text: fallbackNoteText(leading, segment.assistants.length > 0, turn.endedReasonLabel, locale),
+      }]
+      tokens += estimateBlocksTokens(blocks)
+      segmentSteps.push({
+        leading,
+        assistant: { blocks, source: assistantSourceOf(segment.assistants.at(-1)?.source, level, true), sourceMessageIds: [] },
+        tools: [],
+        goalChangesAfter: [],
+      })
+    }
+    if (segment.trailingGoalChanges.length > 0) {
+      const last = segmentSteps[segmentSteps.length - 1]!
+      segmentSteps[segmentSteps.length - 1] = { ...last, goalChangesAfter: [...last.goalChangesAfter, ...segment.trailingGoalChanges] }
+    }
+    steps.push(...segmentSteps)
   }
 
   return { steps, trailingGoalChanges: turn.trailingGoalChanges, tokens, keptTools, foldedTools, droppedTools, keptProblems }
 }
 
-function buildTierPreviewForTurn(
-  turn: SettledTurn,
-  level: DistillLevel,
-  latestPlan: readonly TodoEntry[] | undefined,
-  locale: string | undefined,
-): DistillTierPreview {
-  const planned = planTurnForTier(turn, level, locale)
-  let tokens = planned.tokens
-  if (latestPlan !== undefined && latestPlan.length > 0) {
-    tokens += estimateTextTokens(latestPlan.map(entry => `${entry.status}: ${entry.content}`).join(' · ')) + 4
-  }
-  return {
-    tokens,
-    keptTools: planned.keptTools,
-    foldedTools: planned.foldedTools,
-    droppedTools: planned.droppedTools,
-    keptProblems: planned.keptProblems,
-  }
-}
+type AnalyzedSession = ReturnType<typeof analyzeEvents>
 
-/**
- * Compute per-turn, per-tier previews and monotonic token estimates for the
- * distillation preview stage.
- */
-export function analyzeSessionForDistill(
-  events: readonly RawSessionEvent[],
+function buildPreviewFromAnalyzed(
+  analyzed: AnalyzedSession,
   options: AnalyzeOptions,
-): DistillPreviewResponse {
-  const analyzed = analyzeEvents(events, {
-    ...(options.anchorMessageId === undefined ? {} : { anchorMessageId: options.anchorMessageId }),
-    ...(options.historyMode === undefined ? {} : { historyMode: options.historyMode }),
-    ...(options.locale === undefined ? {} : { locale: options.locale }),
-  })
+  captureLevel?: DistillLevel,
+): { readonly preview: DistillPreviewResponse; readonly capturedPlans?: readonly PlannedTurn[] } {
   const fallbackTitle = options.fallbackTitle?.trim() || options.sessionId
   const firstPrompt = analyzed.turns[0]?.promptExcerpt
   const sourceTitle = analyzed.sourceTitle !== ''
     ? analyzed.sourceTitle
     : singleLineExcerpt(firstPrompt && firstPrompt !== '(attachment)' ? firstPrompt : fallbackTitle, 80)
 
+  const capturedPlans: PlannedTurn[] | undefined = captureLevel === undefined ? undefined : []
+  const tierOf = (planned: PlannedTurn, tokens: number): DistillTierPreview => ({
+    tokens,
+    keptTools: planned.keptTools,
+    foldedTools: planned.foldedTools,
+    droppedTools: planned.droppedTools,
+    keptProblems: planned.keptProblems,
+  })
   const turns: DistillTurnPreview[] = analyzed.turns.map(turn => {
     const todos = turn.stateSnapshot.todos
-    const outline = buildTierPreviewForTurn(turn, 'outline', todos, options.locale)
-    const summary = buildTierPreviewForTurn(turn, 'summary', todos, options.locale)
-    const detailed = buildTierPreviewForTurn(turn, 'detailed', todos, options.locale)
+    const planBonus = todos !== undefined && todos.length > 0
+      ? estimateTextTokens(todos.map(entry => `${entry.status}: ${entry.content}`).join(' · ')) + 4
+      : 0
+    const plans = {
+      outline: planTurnForTier(turn, 'outline', options.locale),
+      summary: planTurnForTier(turn, 'summary', options.locale),
+      detailed: planTurnForTier(turn, 'detailed', options.locale),
+    }
+    if (capturedPlans !== undefined && captureLevel !== undefined) capturedPlans.push(plans[captureLevel])
     // Guarantee deterministic monotonicity even on tiny synthetic turns.
-    const detailedTokens = Math.min(turn.sourceTokens, detailed.tokens)
-    const summaryTokens = Math.min(detailedTokens, summary.tokens)
-    const outlineTokens = Math.min(summaryTokens, outline.tokens)
+    const detailedTokens = Math.min(turn.sourceTokens, plans.detailed.tokens + planBonus)
+    const summaryTokens = Math.min(detailedTokens, plans.summary.tokens + planBonus)
+    const outlineTokens = Math.min(summaryTokens, plans.outline.tokens + planBonus)
     return {
       turn: turn.turn,
       promptExcerpt: turn.promptExcerpt,
@@ -1422,67 +1368,35 @@ export function analyzeSessionForDistill(
       hasPlan: turn.hasPlan,
       sourceTokens: turn.sourceTokens,
       tiers: {
-        outline: { ...outline, tokens: outlineTokens },
-        summary: { ...summary, tokens: summaryTokens },
-        detailed: { ...detailed, tokens: detailedTokens },
+        outline: tierOf(plans.outline, outlineTokens),
+        summary: tierOf(plans.summary, summaryTokens),
+        detailed: tierOf(plans.detailed, detailedTokens),
       },
     }
   })
 
   return {
-    sessionId: options.sessionId,
-    sourceTitle,
-    cwd: options.cwd,
-    ...(options.workspaceId === undefined ? {} : { workspaceId: options.workspaceId }),
-    ...(options.agentPreset === undefined ? {} : { agentPreset: options.agentPreset }),
-    totalTurns: turns.length,
-    defaultThroughTurn: analyzed.defaultThroughTurn,
-    hasCompaction: analyzed.hasCompaction,
-    historyMode: analyzed.historyMode,
-    turns,
+    preview: {
+      sessionId: options.sessionId,
+      sourceTitle,
+      cwd: options.cwd,
+      ...(options.workspaceId === undefined ? {} : { workspaceId: options.workspaceId }),
+      ...(options.agentPreset === undefined ? {} : { agentPreset: options.agentPreset }),
+      totalTurns: turns.length,
+      defaultThroughTurn: analyzed.defaultThroughTurn,
+      hasCompaction: analyzed.hasCompaction,
+      historyMode: analyzed.historyMode,
+      turns,
+    },
+    ...(capturedPlans === undefined ? {} : { capturedPlans }),
   }
 }
 
-function remapLateQuestionReply(
-  input: ExtractedInputMessage,
-  callIdRemap: ReadonlyMap<string, string>,
-): { readonly source: Record<string, unknown>; readonly content: readonly Record<string, unknown>[] } {
-  if (input.source.kind !== 'user-question-reply' || typeof input.source.callId !== 'string') {
-    return { source: input.source, content: input.content }
-  }
-  const oldCallId = input.source.callId
-  const mappedCallId = callIdRemap.get(oldCallId)
-  if (mappedCallId === undefined || mappedCallId === oldCallId) {
-    return { source: input.source, content: input.content }
-  }
-  const source = { ...input.source, callId: mappedCallId }
-  const content = input.content.map(block => {
-    if (block.type !== 'text' || typeof block.text !== 'string') return block
-    try {
-      const parsed: unknown = JSON.parse(block.text)
-      if (isRecord(parsed) && parsed.callId === oldCallId) {
-        return { ...block, text: JSON.stringify({ ...parsed, callId: mappedCallId }) }
-      }
-    } catch {
-      // Leave non-JSON reply bodies intact.
-    }
-    return block
-  })
-  return { source, content }
-}
-
-/**
- * Build a strictly V4-valid array of event tuples representing the source
- * session distilled up through `options.throughTurn` at `options.level`.
- */
-export function buildDistilledSessionEvents(
-  events: readonly RawSessionEvent[],
+function emitDistilledFromAnalyzed(
+  analyzed: AnalyzedSession,
   options: BuildDistilledOptions,
+  preplanned?: readonly PlannedTurn[],
 ): BuildDistilledResult {
-  const analyzed = analyzeEvents(events, {
-    ...(options.historyMode === undefined ? {} : { historyMode: options.historyMode }),
-    ...(options.locale === undefined ? {} : { locale: options.locale }),
-  })
   if (analyzed.turns.length === 0) throw new Error('Source session has no completed turns to distill')
   const throughTurn = Math.min(Math.max(1, options.throughTurn), analyzed.turns.length)
   const selected = analyzed.turns.slice(0, throughTurn)
@@ -1494,7 +1408,8 @@ export function buildDistilledSessionEvents(
     tuples.push(surface ? [type, cloneJson(data), { surfaceOp: 'append' }] : [type, cloneJson(data)])
   }
 
-  const callIdRemap = new Map<string, string>()
+  const usedCallIds = new Set<string>()
+  const usedAssistantIds = new Set<string>()
   const assistantIdRemap = new Map<string, string>()
 
   let sourceTokens = 0
@@ -1510,7 +1425,7 @@ export function buildDistilledSessionEvents(
     const turn = selected[idx]!
     const turnNum = idx + 1
     const isLastTurn = turnNum === selected.length
-    const planned = planTurnForTier(turn, options.level, options.locale)
+    const planned = preplanned?.[idx] ?? planTurnForTier(turn, options.level, options.locale)
     sourceTokens += turn.sourceTokens
     distilledTokens += planned.tokens
     keptTools += planned.keptTools
@@ -1540,42 +1455,52 @@ export function buildDistilledSessionEvents(
 
       for (const item of step.leading) {
         if (item.kind === 'goal-change') emit('goal/change', item.data)
-        else {
-          const remapped = remapLateQuestionReply(item.input, callIdRemap)
-          emit('user/message', { id: randomUUID(), role: 'user', source: remapped.source, content: remapped.content }, true)
-        }
+        else emit('user/message', { id: randomUUID(), role: 'user', source: item.input.source, content: item.input.content }, true)
       }
+
+      const stepCallIds = new Map<string, string>()
+      const resolvedTools = step.tools.map(tool => {
+        const callId = allocUniqueId(tool.callId, usedCallIds, `distill-t${turnNum}`)
+        if (callId !== tool.callId) stepCallIds.set(tool.callId, callId)
+        return { tool, callId }
+      })
+
       if (step.assistant !== undefined) {
-        const emittedAssistantId = randomUUID()
-        for (const sourceId of step.assistant.sourceMessageIds) {
-          assistantIdRemap.set(sourceId, emittedAssistantId)
-        }
+        const preferred = step.assistant.sourceMessageIds.at(-1)
+        const emittedAssistantId = preferred !== undefined && !usedAssistantIds.has(preferred)
+          ? preferred
+          : randomUUID()
+        usedAssistantIds.add(emittedAssistantId)
+        for (const sourceId of step.assistant.sourceMessageIds) assistantIdRemap.set(sourceId, emittedAssistantId)
+        const blocks = stepCallIds.size === 0
+          ? step.assistant.blocks
+          : step.assistant.blocks.map(block => (
+            block.type === 'tool-call' && typeof block.id === 'string' && stepCallIds.has(block.id)
+              ? { ...block, id: stepCallIds.get(block.id)! }
+              : block
+          ))
         emit('assistant/message', {
           turn: turnNum,
           step: stepNum,
           stream: [],
-          message: { id: emittedAssistantId, role: 'assistant', source: step.assistant.source, content: step.assistant.blocks },
+          message: { id: emittedAssistantId, role: 'assistant', source: step.assistant.source, content: blocks },
         }, true)
       }
-      for (const tool of step.tools) {
-        callIdRemap.set(tool.sourceCallId, tool.callId)
-        emit('tool/call', { turn: turnNum, step: stepNum, callId: tool.callId, name: tool.name, arguments: tool.arguments })
+
+      for (const { tool, callId } of resolvedTools) {
+        emit('tool/call', { turn: turnNum, step: stepNum, callId, name: tool.name, arguments: tool.arguments })
         if (tool.ptcDispatches !== undefined) {
+          const subRemap = new Map<string, string>()
           for (const sub of tool.ptcDispatches) {
-            callIdRemap.set(sub.sourceSubCallId, sub.subCallId)
-            emit('tool/ptc-dispatch-start', {
-              rootCallId: sub.rootCallId,
-              parentCallId: sub.parentCallId,
-              subCallId: sub.subCallId,
-              name: sub.name,
-              arguments: sub.arguments,
-            })
+            const subCallId = allocUniqueId(sub.subCallId, usedCallIds, `${callId}:ptc`)
+            if (subCallId !== sub.subCallId) subRemap.set(sub.subCallId, subCallId)
+            const parentCallId = sub.parentCallId === tool.callId
+              ? callId
+              : (subRemap.get(sub.parentCallId) ?? sub.parentCallId)
+            const base = { rootCallId: callId, parentCallId, subCallId, name: sub.name, arguments: sub.arguments }
+            emit('tool/ptc-dispatch-start', base)
             emit('tool/ptc-dispatch', {
-              rootCallId: sub.rootCallId,
-              parentCallId: sub.parentCallId,
-              subCallId: sub.subCallId,
-              name: sub.name,
-              arguments: sub.arguments,
+              ...base,
               isError: sub.isError,
               content: sub.content,
               ...(sub.meta === undefined ? {} : { meta: sub.meta }),
@@ -1591,14 +1516,14 @@ export function buildDistilledSessionEvents(
           message: {
             id: randomUUID(),
             role: 'tool',
-            source: { kind: 'tool', callId: tool.callId },
-            toolCallId: tool.callId,
+            source: { kind: 'tool', callId },
+            toolCallId: callId,
             isError: tool.isError,
             content: tool.blocks,
           },
         }, true)
         if (tool.presentedFiles !== undefined) {
-          emit('deliverables/presented', { turn: turnNum, callId: tool.callId, files: tool.presentedFiles })
+          emit('deliverables/presented', { turn: turnNum, callId, files: tool.presentedFiles })
         }
       }
       if (isLastTurn && stepIdx === planned.steps.length - 1 && latestPlan !== undefined && latestPlan.length > 0) {
@@ -1611,9 +1536,7 @@ export function buildDistilledSessionEvents(
     emit('turn/end', { turn: turnNum, reason: turn.endedReason })
     for (const decision of turn.actionCardDecisions) {
       const mappedCardId = typeof decision.cardId === 'string' ? assistantIdRemap.get(decision.cardId) : undefined
-      if (mappedCardId !== undefined) {
-        emit('action-cards/decision', { ...decision, cardId: mappedCardId })
-      }
+      if (mappedCardId !== undefined) emit('action-cards/decision', { ...decision, cardId: mappedCardId })
     }
   }
 
@@ -1626,4 +1549,44 @@ export function buildDistilledSessionEvents(
     droppedTools,
     keptProblems,
   }
+}
+
+/** Compute per-turn, per-tier previews and monotonic token estimates for the distillation preview stage. */
+export function analyzeSessionForDistill(
+  events: readonly RawSessionEvent[],
+  options: AnalyzeOptions,
+): DistillPreviewResponse {
+  return buildPreviewFromAnalyzed(analyzeEvents(events, options), options).preview
+}
+
+/** Build a strictly V4-valid array of event tuples distilled up through `options.throughTurn` at `options.level`. */
+export function buildDistilledSessionEvents(
+  events: readonly RawSessionEvent[],
+  options: BuildDistilledOptions,
+): BuildDistilledResult {
+  return emitDistilledFromAnalyzed(analyzeEvents(events, options), options)
+}
+
+/** Single-pass preview analysis plus distilled tuple build for `GET /preview`, reusing `analyzeEvents` and `PlannedTurn[]`. */
+export function previewAndBuildDistilled(
+  events: readonly RawSessionEvent[],
+  options: PreviewAndBuildOptions,
+): PreviewAndBuildResult {
+  const analyzed = analyzeEvents(events, options)
+  const previewLevel = options.level ?? 'summary'
+  const { preview, capturedPlans } = buildPreviewFromAnalyzed(analyzed, options, previewLevel)
+  if (preview.totalTurns === 0 || options.cwd === '') return { preview }
+  const previewThroughTurn = Math.min(Math.max(1, options.throughTurn ?? preview.defaultThroughTurn), preview.totalTurns)
+  const built = emitDistilledFromAnalyzed(
+    analyzed,
+    {
+      level: previewLevel,
+      throughTurn: previewThroughTurn,
+      title: preview.sourceTitle,
+      ...(options.locale === undefined ? {} : { locale: options.locale }),
+      ...(options.historyMode === undefined ? {} : { historyMode: options.historyMode }),
+    },
+    capturedPlans,
+  )
+  return { preview, built, previewLevel, previewThroughTurn }
 }

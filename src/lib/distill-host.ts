@@ -18,8 +18,8 @@ import { randomUUID } from 'node:crypto'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionObservation, SessionObservationOptions } from '@deepseek-ai/dsh-session-query'
 import {
-  analyzeSessionForDistill,
   buildDistilledSessionEvents,
+  previewAndBuildDistilled,
   type BuildDistilledOptions,
   type BuildDistilledResult,
   type DistilledEventTuple,
@@ -390,28 +390,18 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
     const input = parsed.value
     return withSourceSession(request, input.sessionId, 'preview-unavailable', source => {
       const workspace = findWorkspace(deps.workspaceRegistry, input.sessionId, source.cwd)
-      const preview = analyzeSessionForDistill(source.events, {
+      const { preview, built, previewLevel, previewThroughTurn } = previewAndBuildDistilled(source.events, {
         sessionId: input.sessionId,
         cwd: source.cwd,
         ...(workspace?.id === undefined ? {} : { workspaceId: workspace.id }),
         ...(source.agentPreset === undefined ? {} : { agentPreset: source.agentPreset }),
         ...(input.anchorMessageId === undefined ? {} : { anchorMessageId: input.anchorMessageId }),
         ...(input.locale === undefined ? {} : { locale: input.locale }),
+        ...(input.level === undefined ? {} : { level: input.level }),
+        ...(input.throughTurn === undefined ? {} : { throughTurn: input.throughTurn }),
         ...(input.historyMode === undefined ? {} : { historyMode: input.historyMode }),
       })
-      if (preview.totalTurns === 0 || source.cwd === '') return jsonResponse(preview)
-      const previewLevel = input.level ?? 'summary'
-      const previewThroughTurn = Math.min(
-        Math.max(1, input.throughTurn ?? preview.defaultThroughTurn),
-        preview.totalTurns,
-      )
-      const built = buildDistilledSessionEvents(source.events, {
-        level: previewLevel,
-        throughTurn: previewThroughTurn,
-        title: preview.sourceTitle,
-        ...(input.locale === undefined ? {} : { locale: input.locale }),
-        ...(input.historyMode === undefined ? {} : { historyMode: input.historyMode }),
-      })
+      if (built === undefined) return jsonResponse(preview)
       const previewSessionId = pool.mount({
         sourceSessionId: input.sessionId,
         cwd: source.cwd,

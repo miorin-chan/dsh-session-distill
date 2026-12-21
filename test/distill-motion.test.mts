@@ -674,6 +674,86 @@ test('compaction history option appears only when hasCompaction is true and togg
   assert.equal(createBodies[0]!.throughTurn, 1)
 })
 
+test('failed historyMode switch keeps checkbox aligned with displayed preview and surfaces Toast error', async t => {
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  let calls = 0
+  const harness = await mountClientHarness({
+    fetch: async url => {
+      if (url.startsWith('/api/dsh-session-distill/preview?')) {
+        calls += 1
+        if (calls === 2) return { ok: false, json: async () => ({ error: 'preview-unavailable' }) }
+        return {
+          ok: true,
+          json: async () => ({
+            sourceTitle: 'Compacted Chat',
+            totalTurns: 2,
+            defaultThroughTurn: 2,
+            hasCompaction: true,
+            historyMode: 'transcript',
+            previewLevel: 'summary',
+            previewThroughTurn: 2,
+            turns: [
+              {
+                turn: 1, promptExcerpt: 'Turn 1', sourceTokens: 500,
+                tiers: {
+                  outline: { tokens: 100, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                  summary: { tokens: 200, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                  detailed: { tokens: 300, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                },
+              },
+              {
+                turn: 2, promptExcerpt: 'Turn 2', sourceTokens: 500,
+                tiers: {
+                  outline: { tokens: 100, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                  summary: { tokens: 200, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                  detailed: { tokens: 300, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                },
+              },
+            ],
+          }),
+        }
+      }
+      return { ok: false, json: async () => ({}) }
+    },
+  })
+
+  const translate = (key: string) => key
+  let renderer!: ReturnType<typeof TestRenderer.create>
+  await TestRenderer.act(async () => {
+    renderer = TestRenderer.create(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(harness.ActionButton, { sessionId: 'session-source', messageId: 'msg-1', t: translate }),
+        React.createElement(harness.OverlayHost, {
+          t: translate,
+          SessionProvider: ({ children }: { children: React.ReactNode }) => React.createElement(React.Fragment, null, children),
+          renderSlot: () => null,
+        }),
+      ),
+    )
+  })
+  t.after(async () => {
+    await TestRenderer.act(async () => { renderer.unmount() })
+    harness.dispose()
+  })
+
+  const trigger = renderer.root.find(node => node.props?.['data-session-distill-trigger'] === '')
+  await TestRenderer.act(async () => {
+    ;(trigger.props.onClick as (event: { currentTarget: { getBoundingClientRect: () => DOMRectInit } }) => void)({
+      currentTarget: { getBoundingClientRect: () => ({ left: 486, top: 346, width: 28, height: 28 }) },
+    })
+  })
+  const checkbox = renderer.root.find(node => node.type === harness.Checkbox)
+  assert.equal(checkbox.props.checked, false)
+
+  await TestRenderer.act(async () => {
+    ;(checkbox.props.onChange as (next: boolean) => void)(true)
+  })
+  assert.equal(renderer.root.find(node => node.type === harness.Checkbox).props.checked, false)
+  assert.equal(renderer.root.find(node => node.type === harness.Toast).props.text, 'loadFailed')
+})
+
 test('ready stage uses native Tag, top autoFocus Menu, Toast errors, unified StateDot, title blur, user width, and layer-safe Escape', async t => {
   ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
   let createCalls = 0

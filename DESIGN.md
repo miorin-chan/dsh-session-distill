@@ -61,16 +61,16 @@
 - **轮内保序、多步与多模态**：按源轮次内真实因果顺序重建，每次在助手输出后出现新保留输入时切分因果段；
   每个发射的 `assistant/message` 独占一个递增步骤（`step = 1, 2, ...`）以匹配原生 `ChatView` 的单步渲染约定。
   保留 `user/message`、`assistant/message`、`tool/result` 中的多模态块（如 `image`）并重放 `image/offload` 标记；
-  保留工具对应的 `deliverables/presented`（重映射 `callId`），
+  保留工具对应的 `deliverables/presented`（沿用原 `callId`，冲突时兜底重分配），
   并在 `assistant/message` 内容被改动时剥离失效的 `replayState`。
 - **用户互动与 PTC 子调用保留**：`ask_user_question`、`request_user_input`、`exit_plan_mode` 属于用户互动工具，
   无论原生调用还是 PTC 内的 `tool/ptc-dispatch-start` / `tool/ptc-dispatch`，
   在全三档均完整保留且不截断问答 JSON 与计划 Markdown，
   以确保预览与新会话均能原生渲染 `QuestionReplyBubble` 与 `PlanCard`；
-  当父级 `run_code` 被保留时原样重映射重放 PTC 子调用，
+  当父级 `run_code` 被保留时沿用未冲突的原 ID 重放 PTC 子调用，
   当父级 `run_code` 被折叠或舍弃时将其中已结清的交互子调用提升为独立 V4 工具三元组。
-  超时问答对应的后续 `user-question-reply` 同步重映射 `callId`，
-  并对已保留助手回复对应的 `action-cards/decision` 重映射 `cardId` 保留。
+  沿用原 `callId` / `subCallId` 使超时问答对应的后续 `user-question-reply` 自然对齐，
+  并对已保留助手回复对应的 `action-cards/decision` 保留或重映射 `cardId`。
 - **会话状态延续**：截至切点继承最新 `agent-preset/selected`、`model/selection`、
   `workspace-root/change`（含遗留 `working-directory/change` 提升）、有效 `plan/mode`、
   `permission/preset`、`sandbox/mode`、`approval/policy` 与非空 `todo/write`（显式清空会覆盖旧待办），
@@ -111,7 +111,7 @@
 | --- | --- |
 | 整窗展开与原生渲染 | 点击 **提炼** 或执行 `/distill` 后从触发位置展开并精确覆盖整个会话窗口（左侧栏仍可见），中部由原生 `ChatView` 真实渲染各档位用户气泡、问答气泡、计划卡片、失败退出码卡片与折叠摘要；左侧会话进度可正常点击跳转且正文复制可用；临时预览会话不会泄漏到侧栏，关闭或确认后立即释放。 |
 | 三档单调性 | 对同一源会话、历史模式与切点，估算 token 满足 `骨架 ≤ 摘要 ≤ 详细 ≤ 源会话`，且工具数与失败数统计准确。 |
-| 语义保真与互动保留 | `<system-reminder>` 环境快照与目录不会出现在提炼结果或伪装为用户发言；`ask_user_question`、`request_user_input`、`exit_plan_mode`（含原生与 PTC）及 `action-cards/decision` 在全三档均完整保留并原生渲染；保留的 `session-reference`、`skill-invocation`、`compact-checkpoint`、`relay`、`notice`、`user-question-reply` 等原样保留 `source` 并同步重映射 `callId`。 |
+| 语义保真与互动保留 | `<system-reminder>` 环境快照与目录不会出现在提炼结果或伪装为用户发言；`ask_user_question`、`request_user_input`、`exit_plan_mode`（含原生与 PTC）及 `action-cards/decision` 在全三档均完整保留并原生渲染；保留的 `session-reference`、`skill-invocation`、`compact-checkpoint`、`relay`、`notice`、`user-question-reply` 等原样保留 `source` 并保持 `callId` 对齐。 |
 | 历史压缩双模式 | 已压缩长会话默认按 `transcript` 模式保留全部已完成轮次的用户提问与互动；勾选 **沿用历史压缩摘要**（`compacted` 模式）后按压缩摘要折叠旧轮次，同时保留空闲 `/compact` 摘要与当轮被屏蔽的用户提问气泡。 |
 | 时序、多模态与状态延续 | 轮内中途插话与后续工具保持先后顺序且每步至多一条 `assistant/message`；多模态块与 `image/offload` 标记、对应工具的 `deliverables/presented`、最新 `workspace-root/change`/`plan/mode`/权限/待办（含清空）及完整 `goal/change` 链均正确延续至切点；被完全屏蔽的旧轮次不产生空轮。 |
 | V4 合法性与原生渲染 | 导出的新会话通过 V4 生命周期校验（工具三元组配对、`system/message` 头节点、`session/title` `messageSeqs: []`）；保留的失败命令正确渲染非零退出码卡片。 |

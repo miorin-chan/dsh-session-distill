@@ -317,15 +317,11 @@ export function DistillStage({
   const updateAbortRef = useRef<AbortController | undefined>(undefined)
   const updateSeqRef = useRef(0)
   const submitErrorSeqRef = useRef(0)
-  const mountedConditionRef = useRef<{ level: DistillLevel; throughTurn: number; historyMode: DistillHistoryMode } | undefined>(undefined)
+  const mountedKeyRef = useRef<string | undefined>(undefined)
   const initialPanelRef = useRef<string | null>(getLayout()?.panelInfo?.getSnapshot().activePanelId ?? null)
   const initialMainSessionRef = useRef<string | undefined>(mainRetainedSessionId(getSessions()))
   const titleRef = useRef(title)
-  const levelRef = useRef(level)
-  const historyModeRef = useRef(historyMode)
   titleRef.current = title
-  levelRef.current = level
-  historyModeRef.current = historyMode
   creatingRef.current = creating
 
   const showSubmitError = useCallback((text: string): void => {
@@ -572,143 +568,123 @@ export function DistillStage({
     }
   }, [disposeDisplayed])
 
+  const beginRequest = useCallback(() => {
+    updateAbortRef.current?.abort()
+    const controller = new AbortController()
+    updateAbortRef.current = controller
+    const seq = ++updateSeqRef.current
+    return {
+      controller,
+      isCurrent: () => aliveRef.current && !controller.signal.aborted && seq === updateSeqRef.current,
+    }
+  }, [])
+
+  const fetchPreviewSnapshot = useCallback(async (
+    nextLevel: DistillLevel,
+    nextMode: DistillHistoryMode,
+    signal: AbortSignal,
+    isCurrent: () => boolean,
+    includeNetworkDetail = false,
+  ): Promise<
+    | { readonly ok: true; readonly preview: DistillPreviewResponse; readonly entry: DisplayedPreview | undefined }
+    | { readonly ok: false; readonly errorText: string }
+    | undefined
+  > => {
+    const params = new URLSearchParams({
+      sessionId: request.sessionId,
+      locale,
+      level: nextLevel,
+      historyMode: nextMode,
+    })
+    if (request.anchorMessageId !== undefined && request.anchorMessageId !== '') {
+      params.set('anchorMessageId', request.anchorMessageId)
+    }
+    try {
+      const response = await fetch(`${DISTILL_PREVIEW_PATH}?${params.toString()}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal,
+      })
+      const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewResponse> & { error?: string } | undefined
+      if (!isCurrent()) {
+        if (payload?.previewSessionId) releasePreviewOnHost(payload.previewSessionId)
+        return undefined
+      }
+      if (!response.ok || payload === undefined || !Array.isArray(payload.turns)) {
+        return { ok: false, errorText: t(errorKeyOf(payload?.error, 'loadFailed')) }
+      }
+      const next = { ...payload, historyMode: payload.historyMode ?? nextMode } as DistillPreviewResponse
+      let entry: DisplayedPreview | undefined
+      if (next.totalTurns > 0 && typeof next.previewSessionId === 'string') {
+        entry = await activatePreviewSession(next.previewSessionId, signal, isCurrent)
+        if (entry === undefined) return undefined
+      }
+      return { ok: true, preview: next, entry }
+    } catch (error) {
+      if (!isCurrent()) return undefined
+      return {
+        ok: false,
+        errorText: includeNetworkDetail && error instanceof Error ? `${t('loadFailed')} (${error.message})` : t('loadFailed'),
+      }
+    }
+  }, [activatePreviewSession, locale, request.anchorMessageId, request.sessionId, t])
+
   // Initial load: fetch preview metadata and mount initial ephemeral native session.
   useEffect(() => {
-    const controller = new AbortController()
+    const { controller, isCurrent } = beginRequest()
     setPhase('loading')
     setErrorText(undefined)
     setSubmitError(undefined)
     setTitleEdited(false)
     setHistoryMode('transcript')
     setSwitchingPreview(false)
-    mountedConditionRef.current = undefined
-    const isCurrent = () => aliveRef.current && !controller.signal.aborted
-    const params = new URLSearchParams({
-      sessionId: request.sessionId,
-      locale,
-      level: 'summary',
-      historyMode: 'transcript',
-    })
-    if (request.anchorMessageId !== undefined && request.anchorMessageId !== '') {
-      params.set('anchorMessageId', request.anchorMessageId)
-    }
-    void fetch(`${DISTILL_PREVIEW_PATH}?${params.toString()}`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    }).then(async response => {
-      const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewResponse> & { error?: string } | undefined
-      if (!isCurrent()) {
-        if (payload?.previewSessionId) releasePreviewOnHost(payload.previewSessionId)
-        return
-      }
-      if (!response.ok || payload === undefined || !Array.isArray(payload.turns)) {
-        setErrorText(t(errorKeyOf(payload?.error, 'loadFailed')))
+    mountedKeyRef.current = undefined
+    void fetchPreviewSnapshot('summary', 'transcript', controller.signal, isCurrent, true).then(result => {
+      if (result === undefined) return
+      if (!result.ok) {
+        setErrorText(result.errorText)
         setPhase('error')
         return
       }
-      const next = payload as DistillPreviewResponse
+      const { preview: next, entry } = result
       const initialTurn = next.previewThroughTurn ?? (next.defaultThroughTurn || next.totalTurns || 1)
       const initialLevel = next.previewLevel ?? 'summary'
-      const initialMode = next.historyMode ?? 'transcript'
-      const initialTitle = defaultTitle(next.sourceTitle, initialLevel, t)
-      let mounted: DisplayedPreview | undefined
-      if (next.totalTurns > 0 && typeof next.previewSessionId === 'string') {
-        try {
-          mounted = await activatePreviewSession(next.previewSessionId, controller.signal, isCurrent)
-          if (mounted === undefined) return
-        } catch {
-          if (!isCurrent()) return
-          setErrorText(t('loadFailed'))
-          setPhase('error')
-          return
-        }
-      }
-      mountedConditionRef.current = { level: initialLevel, throughTurn: initialTurn, historyMode: initialMode }
+      mountedKeyRef.current = `${next.historyMode}:${initialLevel}:${initialTurn}`
       setPreview(next)
       setLevel(initialLevel)
-      setHistoryMode(initialMode)
+      setHistoryMode(next.historyMode)
       setThroughTurn(initialTurn)
-      setTitle(initialTitle)
-      if (mounted !== undefined) swapDisplayed(mounted, true)
+      setTitle(defaultTitle(next.sourceTitle, initialLevel, t))
+      if (entry !== undefined) swapDisplayed(entry, true)
       setPhase('ready')
-    }).catch(error => {
-      if (!isCurrent()) return
-      setErrorText(error instanceof Error ? `${t('loadFailed')} (${error.message})` : t('loadFailed'))
-      setPhase('error')
     })
-    return () => {
-      controller.abort()
-    }
-  }, [activatePreviewSession, locale, request.anchorMessageId, request.sessionId, retryToken, swapDisplayed, t])
+    return () => { controller.abort() }
+  }, [beginRequest, fetchPreviewSnapshot, retryToken, swapDisplayed, t])
 
   // Switch between full transcript distillation and compacted-history folding.
-  const handleHistoryModeChange = useCallback((nextMode: DistillHistoryMode): void => {
-    if (creatingRef.current || nextMode === historyModeRef.current) return
-    const prevMode = historyModeRef.current
-    setHistoryMode(nextMode)
+  const handleHistoryModeChange = (nextMode: DistillHistoryMode): void => {
+    if (creatingRef.current || nextMode === historyMode) return
+    const { controller, isCurrent } = beginRequest()
     setTurnMenuOpen(false)
     setSwitchingPreview(true)
     setSubmitError(undefined)
-    updateAbortRef.current?.abort()
-    const controller = new AbortController()
-    updateAbortRef.current = controller
-    const seq = ++updateSeqRef.current
-    const isCurrent = () => aliveRef.current && !controller.signal.aborted && seq === updateSeqRef.current
-    const activeLevel = levelRef.current
-    const params = new URLSearchParams({
-      sessionId: request.sessionId,
-      locale,
-      level: activeLevel,
-      historyMode: nextMode,
-    })
-    if (request.anchorMessageId !== undefined && request.anchorMessageId !== '') {
-      params.set('anchorMessageId', request.anchorMessageId)
-    }
-    void fetch(`${DISTILL_PREVIEW_PATH}?${params.toString()}`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    }).then(async response => {
-      const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewResponse> & { error?: string } | undefined
-      if (!isCurrent()) {
-        if (payload?.previewSessionId) releasePreviewOnHost(payload.previewSessionId)
-        return
-      }
-      if (!response.ok || payload === undefined || !Array.isArray(payload.turns)) {
-        setHistoryMode(prevMode)
-        showSubmitError(t(errorKeyOf(payload?.error, 'loadFailed')))
+    void fetchPreviewSnapshot(level, nextMode, controller.signal, isCurrent).then(result => {
+      if (result === undefined) return
+      if (!result.ok) {
+        showSubmitError(result.errorText)
         setSwitchingPreview(false)
         return
       }
-      const next = { ...payload, historyMode: payload.historyMode ?? nextMode } as DistillPreviewResponse
+      const { preview: next, entry } = result
       const nextTurn = next.previewThroughTurn ?? (next.defaultThroughTurn || next.totalTurns || 1)
-      let nextEntry: DisplayedPreview | undefined
-      if (next.totalTurns > 0 && typeof next.previewSessionId === 'string') {
-        try {
-          nextEntry = await activatePreviewSession(next.previewSessionId, controller.signal, isCurrent)
-          if (nextEntry === undefined) return
-        } catch {
-          if (!isCurrent()) return
-          setHistoryMode(prevMode)
-          showSubmitError(t('loadFailed'))
-          setSwitchingPreview(false)
-          return
-        }
-      }
-      mountedConditionRef.current = { level: activeLevel, throughTurn: nextTurn, historyMode: nextMode }
+      mountedKeyRef.current = `${nextMode}:${level}:${nextTurn}`
       setPreview(next)
+      setHistoryMode(nextMode)
       setThroughTurn(nextTurn)
-      if (nextEntry !== undefined) swapDisplayed(nextEntry, true)
-      else swapDisplayed(undefined, true)
-      setSwitchingPreview(false)
-    }).catch(() => {
-      if (!isCurrent()) return
-      setHistoryMode(prevMode)
-      showSubmitError(t('loadFailed'))
+      swapDisplayed(entry, true)
       setSwitchingPreview(false)
     })
-  }, [activatePreviewSession, locale, request.anchorMessageId, request.sessionId, showSubmitError, swapDisplayed, t])
+  }
 
   // Keep default title synced until manually edited.
   useEffect(() => {
@@ -719,28 +695,11 @@ export function DistillStage({
 
   // Swap the ephemeral preview Session whenever tier or turn cutpoint changes.
   useEffect(() => {
-    if (
-      phase !== 'ready'
-      || preview === undefined
-      || preview.totalTurns === 0
-      || (preview.historyMode ?? 'transcript') !== historyMode
-    ) return
-    const mounted = mountedConditionRef.current
-    if (
-      mounted !== undefined
-      && mounted.level === level
-      && mounted.throughTurn === throughTurn
-      && mounted.historyMode === historyMode
-      && displayedRef.current !== undefined
-    ) {
-      return
-    }
-    mountedConditionRef.current = undefined
-    updateAbortRef.current?.abort()
-    const controller = new AbortController()
-    updateAbortRef.current = controller
-    const seq = ++updateSeqRef.current
-    const isCurrent = () => aliveRef.current && !controller.signal.aborted && seq === updateSeqRef.current
+    if (phase !== 'ready' || preview === undefined || preview.totalTurns === 0) return
+    const conditionKey = `${historyMode}:${level}:${throughTurn}`
+    if (mountedKeyRef.current === conditionKey && displayedRef.current !== undefined) return
+    mountedKeyRef.current = undefined
+    const { controller, isCurrent } = beginRequest()
     setSwitchingPreview(true)
     setSubmitError(undefined)
 
@@ -771,7 +730,7 @@ export function DistillStage({
       try {
         const nextEntry = await activatePreviewSession(payload.previewSessionId, controller.signal, isCurrent)
         if (nextEntry === undefined) return
-        mountedConditionRef.current = { level, throughTurn, historyMode }
+        mountedKeyRef.current = conditionKey
         swapDisplayed(nextEntry, true)
         setSwitchingPreview(false)
       } catch {
@@ -784,7 +743,7 @@ export function DistillStage({
       showSubmitError(t('loadFailed'))
       setSwitchingPreview(false)
     })
-  }, [activatePreviewSession, historyMode, level, locale, phase, preview, request.sessionId, showSubmitError, swapDisplayed, throughTurn, t])
+  }, [activatePreviewSession, beginRequest, historyMode, level, locale, phase, preview, request.sessionId, showSubmitError, swapDisplayed, throughTurn, t])
 
   const tierOptions = useMemo<readonly SegmentedControlOption<DistillLevel>[]>(() => (
     (['outline', 'summary', 'detailed'] as const).map(value => ({ value, label: t(TIER_TEXT_KEYS[value].label) }))

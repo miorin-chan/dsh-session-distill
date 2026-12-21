@@ -69,8 +69,6 @@ function DistillIcon({ size, className }: { readonly size?: number; readonly cla
   )
 }
 
-const vouched = VOUCHED
-
 const DISTILL_STYLES = `
 .dsh-session-distill-btn {
   --size: calc(28px + var(--dsh-content-font-delta, 0px));
@@ -254,7 +252,7 @@ const DISTILL_STYLES = `
 .dsh-distill-native [data-conversation-tabs],
 .dsh-distill-native [data-composer-card],
 .dsh-distill-native [data-composer-dock],
-.dsh-distill-native :is(form, textarea, input:not([type="checkbox"]), [contenteditable="true"]):not(${vouched}) {
+.dsh-distill-native :is(form, textarea, input:not([type="checkbox"]), [contenteditable="true"]):not(${VOUCHED}) {
   display: none !important;
 }
 .dsh-distill-native [data-slot="conversation.composer"] > [data-chain-overlay-fallback] {
@@ -276,14 +274,14 @@ const DISTILL_STYLES = `
   display: none !important;
 }
 @scope (.dsh-distill-native ${PLUGIN_ANCHOR}) to (${HOST_REENTRY}) {
-  :is(${control}):not(${vouched}) {
+  :is(${control}):not(${VOUCHED}) {
     cursor: default;
     interactivity: inert;
   }
-  :is(button, [role="button"]):not(${vouched}) {
+  :is(button, [role="button"]):not(${VOUCHED}) {
     opacity: 0.55;
   }
-  [data-clock] :is(button, [role="button"]):not(${vouched}) {
+  [data-clock] :is(button, [role="button"]):not(${VOUCHED}) {
     display: none !important;
   }
 }

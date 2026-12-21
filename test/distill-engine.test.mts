@@ -9,6 +9,7 @@ import {
 import {
   analyzeSessionForDistill,
   buildDistilledSessionEvents,
+  previewAndBuildDistilled,
   trimHeadTail,
   type DistilledEventTuple,
   type RawSessionEvent,
@@ -611,7 +612,7 @@ test('chronological multi-step causality, replayState hygiene, media blocks, ima
       return `a:${hasImg ? 'img+' : ''}${text.slice(0, 18)}`
     })
   const replyIdx = order.indexOf('u:user-question-reply')
-  const failDeliverableIdx = order.findIndex(item => item.startsWith('del:distill-t1-'))
+  const failDeliverableIdx = order.indexOf('del:c-fail')
   assert.ok(order.indexOf('u:user') < replyIdx, 'initial user must precede mid-turn reply')
   assert.ok(replyIdx < failDeliverableIdx, 'mid-turn reply must precede subsequent problem tool')
   assert.ok(failDeliverableIdx < order.length - 1, 'problem tool must precede final answer')
@@ -628,7 +629,7 @@ test('chronological multi-step causality, replayState hygiene, media blocks, ima
   assertV4Tuples(detailed.tuples)
   assert.equal(detailed.tuples.filter(([t]) => t === 'deliverables/presented').length, 2)
   const detailedAssistants = detailed.tuples.filter(([t]) => t === 'assistant/message').map(([, d]) => d.message as { source: Record<string, unknown>; content: Record<string, unknown>[] })
-  assert.equal(detailedAssistants[0]!.source.replayState, undefined, 'remapped tool-call assistant strips replayState')
+  assert.equal(detailedAssistants[0]!.source.replayState, undefined, 'tool-call assistant strips replayState')
   assert.deepEqual(detailedAssistants.at(-1)!.source.replayState, { opaque: 'sig-final' }, 'untouched final assistant keeps replayState')
 })
 
@@ -967,33 +968,36 @@ test('interactive user questions, plan reviews, PTC dispatches, late reply callI
     }
     assert.equal(parsedNative.answers[0]!.custom, longCustomAnswer)
 
-    // Late user-question-reply callId matches the remapped timed-out ask_user_question callId.
+    // Late user-question-reply callId stays aligned via preserved source callId.
     const lateAskCall = built.tuples.find(([t, d]) =>
       t === 'tool/call' && d.name === 'ask_user_question' && String(d.arguments).includes('q-late'),
     )
     assert.ok(lateAskCall, `${level} must preserve pending ask_user_question`)
-    const mappedLateId = lateAskCall[1].callId as string
+    const lateCallId = lateAskCall[1].callId as string
+    assert.equal(lateCallId, 'c-ask-late')
     const lateReplyMsg = built.tuples.find(([t, d]) =>
       t === 'user/message' && (d.source as { kind: string }).kind === 'user-question-reply',
     )
     assert.ok(lateReplyMsg)
-    assert.equal((lateReplyMsg[1].source as { callId: string }).callId, mappedLateId)
+    assert.equal((lateReplyMsg[1].source as { callId: string }).callId, lateCallId)
     const parsedLateBody = JSON.parse(((lateReplyMsg[1].content as { text: string }[])[0]!).text) as { callId: string }
-    assert.equal(parsedLateBody.callId, mappedLateId)
+    assert.equal(parsedLateBody.callId, lateCallId)
 
-    // action-cards/decision cardId remaps to the emitted final assistant/message.id.
+    // action-cards/decision cardId matches the preserved emitted final assistant/message.id.
     const finalAssistant = [...built.tuples].reverse().find(([t]) => t === 'assistant/message')
     assert.ok(finalAssistant)
     const emittedFinalId = (finalAssistant[1].message as { id: string }).id
+    assert.equal(emittedFinalId, 'a1-final')
     const decision = built.tuples.find(([t]) => t === 'action-cards/decision')
     assert.ok(decision, `${level} must preserve action-cards/decision`)
     assert.equal(decision[1].cardId, emittedFinalId)
     assert.equal(decision[1].phase, 'dismissed')
 
     if (level === 'detailed') {
-      // Detailed keeps run_code and replays all PTC dispatches with remapped root/sub IDs and untruncated plan.
+      // Detailed keeps run_code and replays all PTC dispatches with preserved root/sub IDs and untruncated plan.
       const ptcCall = built.tuples.find(([t, d]) => t === 'tool/call' && d.name === 'run_code')
       assert.ok(ptcCall)
+      assert.equal(ptcCall[1].callId, 'c-ptc')
       const ptcDispatches = built.tuples.filter(([t]) => t === 'tool/ptc-dispatch')
       assert.equal(ptcDispatches.length, 3)
       for (const [, d] of ptcDispatches) {
@@ -1013,10 +1017,17 @@ test('interactive user questions, plan reviews, PTC dispatches, late reply callI
       )
       assert.ok(promotedAsk, `${level} must promote PTC ask_user_question`)
       assert.ok(promotedPlan, `${level} must promote PTC exit_plan_mode untruncated`)
+      assert.equal(promotedAsk[1].callId, 'c-ptc:ptc:2')
+      assert.equal(promotedPlan[1].callId, 'c-ptc:ptc:3')
       assert.equal(JSON.stringify(built.tuples).includes('ROUTINE_READ_BODY'), false)
       assert.equal(JSON.stringify(built.tuples).includes('PTC_READ_BODY'), false)
     }
   }
+  // Detailed keeps interactive PTC tokens symmetric with outline/summary promotion instead of undercounting.
+  assert.ok(
+    buildDistilledSessionEvents(events, { level: 'outline', throughTurn: 1, title: 'O', locale: 'en' }).distilledTokens
+    <= buildDistilledSessionEvents(events, { level: 'detailed', throughTurn: 1, title: 'D', locale: 'en' }).distilledTokens,
+  )
 })
 
 test('compacted mode rescues mid-turn shadowed user prompt and preserves idle /compact checkpoints, while transcript mode keeps every turn and idle tool prune', () => {
@@ -1113,4 +1124,94 @@ test('compacted mode rescues mid-turn shadowed user prompt and preserves idle /c
     sessionId: 's-idle', cwd: '/repo', locale: 'zh',
   })
   assert.equal(idleTranscriptPreview.totalTurns, 2)
+
+  // Idle /compact followed by an unclosed trailing open turn must not swallow the idle checkpoint.
+  const withOpenTurnAfterIdleCompact: RawSessionEvent[] = [
+    ...withTrailingIdleCompact,
+    next({ type: 'turn/start', data: { turn: 3 } }),
+    next({ type: 'step/start', data: { turn: 3, step: 1 } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u3-open', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'STILL_RUNNING' }] } }),
+  ]
+  const openAfterIdleBuilt = buildDistilledSessionEvents(withOpenTurnAfterIdleCompact, {
+    level: 'summary', throughTurn: 1, title: 'Open After Idle', locale: 'zh', historyMode: 'compacted',
+  })
+  assertV4Tuples(openAfterIdleBuilt.tuples)
+  assert.ok(JSON.stringify(openAfterIdleBuilt.tuples).includes('IDLE_FINAL_COMPACT_SUMMARY'))
+  assert.equal(JSON.stringify(openAfterIdleBuilt.tuples).includes('STILL_RUNNING'), false)
+})
+
+test('previewAndBuildDistilled matches separate analyze/build, handles duplicate callIds, and preserves image/offload on rescued prompts', () => {
+  const rich = makeRichSourceEvents()
+  for (const level of ['outline', 'summary', 'detailed'] as const) {
+    const combined = previewAndBuildDistilled(rich, {
+      sessionId: 'session-src', cwd: '/tmp', anchorMessageId: 'a1-final', level, locale: 'zh',
+    })
+    const separatePreview = analyzeSessionForDistill(rich, {
+      sessionId: 'session-src', cwd: '/tmp', anchorMessageId: 'a1-final', locale: 'zh',
+    })
+    assert.deepEqual(combined.preview, separatePreview)
+    assert.equal(combined.previewLevel, level)
+    assert.equal(combined.previewThroughTurn, 1)
+    assert.ok(combined.built)
+    assertV4Tuples(combined.built.tuples)
+    const separateBuilt = buildDistilledSessionEvents(rich, {
+      level, throughTurn: 1, title: separatePreview.sourceTitle, locale: 'zh',
+    })
+    assert.equal(combined.built.distilledTokens, separateBuilt.distilledTokens)
+    assert.equal(combined.built.keptTools, separateBuilt.keptTools)
+    assert.equal(combined.built.foldedTools, separateBuilt.foldedTools)
+    assert.equal(combined.built.droppedTools, separateBuilt.droppedTools)
+    assert.equal(combined.built.tuples.length, separateBuilt.tuples.length)
+  }
+
+  // Empty session returns preview without built tuples.
+  const emptyCombined = previewAndBuildDistilled([], { sessionId: 'empty', cwd: '/tmp' })
+  assert.equal(emptyCombined.preview.totalTurns, 0)
+  assert.equal(emptyCombined.built, undefined)
+
+  // Duplicate callIds across turns are disambiguated cleanly while keeping deliverables & PTC aligned,
+  // and image/offload targeting a rescued mid-turn shadowed prompt survives compacted mode.
+  let seq = 0
+  const next = (e: Omit<RawSessionEvent, 'seq'>): RawSessionEvent => ({ ...e, seq: seq++ })
+  const dupEvents: RawSessionEvent[] = [
+    next({ type: 'turn/start', data: { turn: 1 } }),
+    next({ type: 'step/start', data: { turn: 1, step: 1 } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Turn 1' }] } }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'tool-call', id: 'dup-c', name: 'bash', arguments: '{"command":"exit 1"}' }] } } }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'dup-c', name: 'bash', arguments: '{"command":"exit 1"}' } }),
+    next({ type: 'tool/result', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'tr1', role: 'tool', source: { kind: 'tool', callId: 'dup-c' }, toolCallId: 'dup-c', isError: false, content: [{ type: 'text', text: 'err1\n[exit code: 1]' }] } } }),
+    next({ type: 'deliverables/presented', data: { turn: 1, callId: 'dup-c', files: [{ path: '/f1.txt' }] } }),
+    next({ type: 'step/end', data: { turn: 1, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+
+    next({ type: 'turn/start', data: { turn: 2 } }),
+    next({ type: 'step/start', data: { turn: 2, step: 1 } }),
+    // seq 11: shadowed prompt with image + offload
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Turn 2 with image' }, makeImageBlock('img-rescued')] } }),
+    next({ type: 'image/offload', data: { targets: [{ seq: 11, imageIndexes: [0] }] } }),
+    next({ type: 'user/message', surfaceOp: { op: 'replace', startSeq: 2, endSeq: 11 }, sourceEventSeqs: [2, 3, 5, 11], data: { id: 'cmp', role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'SUMMARY' }] } }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 2, step: 1, message: { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'tool-call', id: 'dup-c', name: 'bash', arguments: '{"command":"exit 2"}' }] } } }),
+    next({ type: 'tool/call', data: { turn: 2, step: 1, callId: 'dup-c', name: 'bash', arguments: '{"command":"exit 2"}' } }),
+    next({ type: 'tool/result', surfaceOp: 'append', data: { turn: 2, step: 1, message: { id: 'tr2', role: 'tool', source: { kind: 'tool', callId: 'dup-c' }, toolCallId: 'dup-c', isError: false, content: [{ type: 'text', text: 'err2\n[exit code: 2]' }] } } }),
+    next({ type: 'deliverables/presented', data: { turn: 2, callId: 'dup-c', files: [{ path: '/f2.txt' }] } }),
+    next({ type: 'step/end', data: { turn: 2, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }),
+  ]
+  const transcriptDup = buildDistilledSessionEvents(dupEvents, { level: 'summary', throughTurn: 2, title: 'Dup' })
+  assertV4Tuples(transcriptDup.tuples)
+  const emittedCallIds = transcriptDup.tuples.filter(([t]) => t === 'tool/call').map(([, d]) => d.callId)
+  assert.equal(new Set(emittedCallIds).size, 2, 'colliding source callIds across turns must be disambiguated')
+  assert.deepEqual(
+    transcriptDup.tuples.filter(([t]) => t === 'deliverables/presented').map(([, d]) => d.callId),
+    emittedCallIds,
+  )
+
+  const compactedOffload = buildDistilledSessionEvents(dupEvents, {
+    level: 'summary', throughTurn: 1, title: 'Rescued Offload', historyMode: 'compacted',
+  })
+  assertV4Tuples(compactedOffload.tuples)
+  const rescuedUser = compactedOffload.tuples.find(([t, d]) => t === 'user/message' && (d.source as { kind: string }).kind === 'user')
+  assert.ok(rescuedUser)
+  const rescuedImg = (rescuedUser[1].content as Record<string, unknown>[]).find(b => b.type === 'image')
+  assert.equal(rescuedImg?.offloaded, true, 'image/offload on rescued human prompt must survive compacted mode')
 })
