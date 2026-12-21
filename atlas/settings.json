@@ -5,6 +5,7 @@
     {
       "id": "detail",
       "control": "detail",
+      "group": "@miorin/dsh-atlas-profile#continue",
       "title": {
         "de": "Sitzung destillieren",
         "en": "Session distill",
