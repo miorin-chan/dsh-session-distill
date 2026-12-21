@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "owner": "@miorin/dsh-session-distill",
+  "items": [
+    {
+      "id": "detail",
+      "control": "detail",
+      "title": {
+        "de": "Sitzung destillieren",
+        "en": "Session distill",
+        "es": "Destilar sesión",
+        "fr": "Distiller la session",
+        "ja": "セッション抽出",
+        "pt": "Destilar sessão",
+        "ru": "Выжимка сессии",
+        "zh": "会话提炼"
+      }
+    }
+  ]
+}

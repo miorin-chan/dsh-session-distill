@@ -27,6 +27,7 @@
     "lib/*.js",
     "LICENSE.dsh-readonly-conversation",
     "cordis.patch.yml",
+    "atlas/settings.json",
     "locale/*.json",
     "icon.svg",
     "README.md",
