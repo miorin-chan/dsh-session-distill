@@ -48,7 +48,7 @@ import {
   modalSelector,
   type SegmentedControlOption,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import { DISTILL_SAFE_ATTR, distillPreviewEvents, inLayer } from './controls.js'
+import { DISTILL_NATIVE_SELECTOR, distillGuard, inLayer } from './controls.js'
 import {
   DISTILL_CREATE_PATH,
   DISTILL_PREVIEW_PATH,
@@ -164,7 +164,7 @@ export function NativeDistillConversation({
     )
   }
   return (
-    <div className="dsh-distill-native" {...distillPreviewEvents}>
+    <div className="dsh-distill-native">
       {renderFactorySlot('conversation.content', {
         variant: 'embedded',
         phase: 'active',
@@ -327,8 +327,6 @@ export function DistillStage({
   const showSubmitError = useCallback((text: string): void => {
     setSubmitError({ seq: ++submitErrorSeqRef.current, text })
   }, [])
-
-  const safeAttrs = useMemo(() => ({ [DISTILL_SAFE_ATTR]: '' }), [])
 
   const clearComposerBlock = useCallback((id: SessionId, block: ComposerBlockLike | undefined): void => {
     if (block === undefined) return
@@ -507,6 +505,9 @@ export function DistillStage({
       }
     }
   }, [])
+
+  // Install native document capture-phase read-only guards while the stage is mounted.
+  useEffect(() => distillGuard.mountDocument(DISTILL_NATIVE_SELECTOR), [])
 
   // Close on Escape (unless creating, composing, or a foreground modal/menu/popover owns Escape).
   useEffect(() => {
@@ -940,7 +941,7 @@ export function DistillStage({
       </div>
 
       <div className="dsh-distill-dock-seat">
-        <div ref={dockCardRef} className="dsh-distill-dock-card" data-distill-dock="" {...safeAttrs}>
+        <div ref={dockCardRef} className="dsh-distill-dock-card" data-distill-dock="">
           {submitError !== undefined ? (
             <Toast
               key={submitError.seq}

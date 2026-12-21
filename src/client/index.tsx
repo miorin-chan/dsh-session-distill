@@ -26,7 +26,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { registerDistillCommand } from './commands.js'
-import { control, disallowedControls, HOST_REENTRY, PLUGIN_ANCHOR, VOUCHED } from './controls.js'
+import { DISTILL_NATIVE_SELECTOR, distillGuard } from './controls.js'
 import {
   DISTILL_CONVERSATION_SLOT,
   DistillStage,
@@ -229,7 +229,7 @@ const DISTILL_STYLES = `
   font-size: 12px;
 }
 
-/* Embedded native ChatView styling & read-only guard. */
+/* Embedded native ChatView styling & shared read-only guard. */
 .dsh-distill-native {
   display: flex;
   flex: 1;
@@ -237,8 +237,6 @@ const DISTILL_STYLES = `
   min-height: 0;
   min-width: 0;
   overflow: hidden;
-  user-select: text;
-  -webkit-user-select: text;
 }
 .dsh-distill-native [data-conversation-content] {
   --dsh-conversation-column-width: 100cqi;
@@ -248,43 +246,7 @@ const DISTILL_STYLES = `
   overscroll-behavior: contain;
   padding-bottom: 12px;
 }
-.dsh-distill-native [data-text-interaction-surface],
-.dsh-distill-native [data-conversation-tabs],
-.dsh-distill-native [data-composer-card],
-.dsh-distill-native [data-composer-dock],
-.dsh-distill-native :is(form, textarea, input:not([type="checkbox"]), [contenteditable="true"]):not(${VOUCHED}) {
-  display: none !important;
-}
-.dsh-distill-native [data-slot="conversation.composer"] > [data-chain-overlay-fallback] {
-  display: contents !important;
-}
-.dsh-distill-native [data-slot="conversation.composer"] > :not([data-chain-overlay-fallback]) {
-  display: none !important;
-}
-/* Disarm disallowed native controls and hide rejected action-row buttons; scope third-party
-   plugin rules so host HOC/factory re-entry (data-slot-children) returns ownership to DSH. */
-:is(${disallowedControls}) {
-  cursor: default;
-  interactivity: inert;
-}
-:is(${disallowedControls}):is(button, [role="button"]) {
-  opacity: 0.55;
-}
-:is(${disallowedControls}):is([data-clock] *):is(button, [role="button"]) {
-  display: none !important;
-}
-@scope (.dsh-distill-native ${PLUGIN_ANCHOR}) to (${HOST_REENTRY}) {
-  :is(${control}):not(${VOUCHED}) {
-    cursor: default;
-    interactivity: inert;
-  }
-  :is(button, [role="button"]):not(${VOUCHED}) {
-    opacity: 0.55;
-  }
-  [data-clock] :is(button, [role="button"]):not(${VOUCHED}) {
-    display: none !important;
-  }
-}
+${distillGuard.css(DISTILL_NATIVE_SELECTOR)}
 
 /* Native bottom Distill Control Card matching InputBar width axis, surface, and single elevation stroke. */
 .dsh-distill-dock-seat {

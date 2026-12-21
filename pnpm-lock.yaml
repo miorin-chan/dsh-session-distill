@@ -68,6 +68,9 @@ importers:
       '@deepseek-ai/dsh-session-query':
         specifier: 0.3.0-rc.4
         version: 0.3.0-rc.4(6e77b362bb7cf8cef525ad425a2b9de6)
+      '@miorin/dsh-readonly-conversation':
+        specifier: link:../../packages/dsh-readonly-conversation
+        version: link:../../packages/dsh-readonly-conversation
       '@types/node':
         specifier: 22.20.5
         version: 22.20.5

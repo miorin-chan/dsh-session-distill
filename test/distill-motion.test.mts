@@ -41,6 +41,7 @@ async function mountClientHarness(options: HarnessOptions = {}) {
   const code = await readFile(new URL('client.js', root), 'utf8')
   const styles: { dataset: Record<string, string>; textContent: string; removed: boolean; remove: () => void }[] = []
   const windowListeners = new Map<string, Set<(event: Record<string, unknown>) => void>>()
+  const documentListeners = new Map<string, Set<(event: Record<string, unknown>) => void>>()
   let overlayQueries = 0
   let foregroundModal = Boolean(options.hasForegroundModal)
   let behindModal = Boolean(options.behindModal)
@@ -56,6 +57,19 @@ async function mountClientHarness(options: HarnessOptions = {}) {
       appendChild(node: (typeof styles)[number]) {
         styles.push(node)
       },
+    },
+    addEventListener(type: string, fn: (event: Record<string, unknown>) => void) {
+      let set = documentListeners.get(type)
+      if (!set) {
+        set = new Set()
+        documentListeners.set(type, set)
+      }
+      set.add(fn)
+    },
+    removeEventListener(type: string, fn: (event: Record<string, unknown>) => void) {
+      const set = documentListeners.get(type)
+      set?.delete(fn)
+      if (set && set.size === 0) documentListeners.delete(type)
     },
     createElement(tag: string) {
       if (tag !== 'style') throw new Error(`unexpected createElement(${tag})`)
@@ -189,6 +203,7 @@ async function mountClientHarness(options: HarnessOptions = {}) {
 
   return {
     styles,
+    documentListeners,
     Checkbox,
     Tooltip,
     Tag,
@@ -266,6 +281,7 @@ test('stage mounts directly on .dsh-distill-stage with origin and unmounts on cl
   })
 
   const trigger = renderer.root.find(node => node.props?.['data-session-distill-trigger'] === '')
+  assert.equal(harness.documentListeners.size, 0, 'ordinary sessions must incur zero document listeners')
   await TestRenderer.act(async () => {
     const onClick = trigger.props.onClick as (event: { currentTarget: { getBoundingClientRect: () => DOMRectInit } }) => void
     onClick({
@@ -278,6 +294,7 @@ test('stage mounts directly on .dsh-distill-stage with origin and unmounts on cl
 
   const findStages = () => renderer.root.findAll(node => node.props?.['data-distill-stage'] === '')
   assert.equal(findStages().length, 1)
+  assert.equal(harness.documentListeners.size, 14, 'open distill stage attaches all 14 capture-phase document guards')
   assert.equal(renderer.root.findAll(node => node.props?.className === 'dsh-distill-surface').length, 0)
   assert.equal(renderer.root.findAll(node => node.props?.className === 'dsh-distill-inner').length, 0)
 
@@ -324,6 +341,7 @@ test('stage mounts directly on .dsh-distill-stage with origin and unmounts on cl
     onTransitionEnd({ target: selfTarget, currentTarget: selfTarget, propertyName: 'transform' })
   })
   assert.equal(findStages().length, 0)
+  assert.equal(harness.documentListeners.size, 0, 'closing distill stage detaches all capture-phase document guards')
 })
 
 test('invalid or out-of-bounds originRect falls back or clamps, and reduced motion closes immediately', async t => {
@@ -477,11 +495,15 @@ test('injected stylesheet aligns dock card elevation stroke, width axis, title i
   assert.ok(css.includes('[data-clock] > button:first-of-type'), 'native Copy button must remain allowed')
   assert.ok(css.includes('[data-question-reply] button'), 'QuestionReplyBubble copy button must remain allowed')
   assert.ok(css.includes('button[data-plan-card]'), 'PlanCard button must remain allowed')
-  assert.match(css, /:is\(\[data-clock\] \*\):is\(button, \[role="button"\]\)\s*\{\s*display:\s*none !important;\s*\}/)
+  assert.equal(css.includes(':not()'), false, 'omitted safeAttr must not emit empty :not() clauses')
+  assert.match(css, /:is\(\[data-clock\] \*\):is\(button, \[role="button"\]\)\s*\{\s*display:\s*none !important;?\s*\}/)
 })
 
 test('read-only guard respects host HOC re-entry for TurnNavigator and reading controls while blocking third-party and mutating actions', async () => {
-  const { allowed, distillPreviewEvents, HOST_REENTRY, PLUGIN_ANCHOR, readingControls, SAFE } = await import('../src/client/controls.ts')
+  const { HOST_REENTRY } = await import('@miorin/dsh-readonly-conversation')
+  const { distillGuard } = await import('../src/client/controls.ts')
+  const { allowed, handleEvent, selectors } = distillGuard
+  const { pluginAnchor: PLUGIN_ANCHOR, readingControls } = selectors
   interface FakeNode {
     readonly parentElement: FakeNode | null
     readonly selectors: ReadonlySet<string>
@@ -489,8 +511,8 @@ test('read-only guard respects host HOC re-entry for TurnNavigator and reading c
     matches(selector: string): boolean
     closest(selector: string): FakeNode | null
   }
-  const makeNode = (parentElement: FakeNode | null, selectors: readonly string[]): FakeNode => {
-    const set = new Set(selectors)
+  const makeNode = (parentElement: FakeNode | null, matchedSelectors: readonly string[]): FakeNode => {
+    const set = new Set(matchedSelectors)
     const node: FakeNode = {
       parentElement,
       selectors: set,
@@ -535,33 +557,34 @@ test('read-only guard respects host HOC re-entry for TurnNavigator and reading c
   const planCardBtn = makeNode(hostReentry, ['button', 'button[data-plan-card]', readingControls])
   const forkBtn = makeNode(hostReentry, ['button'])
   const caesuraOwnBtn = makeNode(caesuraWrap, ['button', readingControls])
-  const vouchedPluginBtn = makeNode(caesuraWrap, ['button', SAFE])
+  const archiveSafePluginBtn = makeNode(caesuraWrap, ['button', '[data-archive-safe]', readingControls])
 
+  assert.equal(selectors.safe, null, 'ephemeral distill preview must not expose a third-party opt-in safeAttr')
   assert.equal(allowed(navBtn as unknown as Element, root as unknown as Element), true, 'TurnNavigator inside host re-entry must be clickable')
   assert.equal(allowed(copyBtn as unknown as Element, root as unknown as Element), true, 'native Copy button inside host re-entry must be clickable')
   assert.equal(allowed(questionCopyBtn as unknown as Element, root as unknown as Element), true, 'QuestionReplyBubble copy must be clickable')
   assert.equal(allowed(planCardBtn as unknown as Element, root as unknown as Element), true, 'PlanCard must be clickable')
   assert.equal(allowed(forkBtn as unknown as Element, root as unknown as Element), false, 'Fork button must stay blocked')
   assert.equal(allowed(caesuraOwnBtn as unknown as Element, root as unknown as Element), false, 'third-party button outside host re-entry must stay blocked')
-  assert.equal(allowed(vouchedPluginBtn as unknown as Element, root as unknown as Element), true, 'explicitly vouched button remains allowed')
+  assert.equal(allowed(archiveSafePluginBtn as unknown as Element, root as unknown as Element), false, 'data-archive-safe must not bypass distill preview guard')
 
-  // Capture-phase click handler allows TurnNavigator and blocks Fork.
+  // Capture-phase DOM event handler allows TurnNavigator and blocks Fork.
   let navBlocked = false
-  distillPreviewEvents.onClickCapture!({
+  handleEvent({
+    type: 'click',
     target: navBtn,
-    currentTarget: root,
     preventDefault() { navBlocked = true },
     stopPropagation() { navBlocked = true },
-  } as never)
+  } as never, root as unknown as Element)
   assert.equal(navBlocked, false)
 
   let forkBlocked = false
-  distillPreviewEvents.onClickCapture!({
+  handleEvent({
+    type: 'click',
     target: forkBtn,
-    currentTarget: root,
     preventDefault() { forkBlocked = true },
     stopPropagation() { forkBlocked = true },
-  } as never)
+  } as never, root as unknown as Element)
   assert.equal(forkBlocked, true)
 })
 

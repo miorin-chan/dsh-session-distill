@@ -22,5 +22,7 @@
 - Defaults compacted sessions to full append-origin transcript distillation (`historyMode: 'transcript'`)
   with an opt-in native checkbox (`historyMode: 'compacted'`) to reuse compaction summaries
   while preserving idle `/compact` checkpoints and rescuing mid-turn shadowed user prompts.
-- Scopes the preview read-only guard across host HOC/factory re-entry boundaries so the left `TurnNavigator` rail,
-  message Copy, question-reply copy, plan cards, and deliverables stay interactive alongside frame-wrapping plugins.
+- Shares the read-only conversation DOM guard and complementary `@scope` CSS with `@miorin/dsh-archived-session-viewer`
+  via `@miorin/dsh-readonly-conversation` (`composer: 'hidden'`, copy-only, document capture-phase mounting while open),
+  preserving host HOC/factory re-entry boundaries for the left `TurnNavigator` rail, message Copy, question-reply copy,
+  plan cards, deliverables, and `TodoPanel` while blocking mutating built-in and third-party controls.
