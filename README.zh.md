@@ -21,10 +21,6 @@
 - **原会话无损**：仅新建同工作区会话并延续 `cwd`、`agentPreset`、`model/selection`、`workspace-root/change`、
   `plan/mode`、权限与 `goal/change` 状态链，不改写源日志。
 
-## 兼容条件
-
-- DeepSeek Harness `>=0.3.0-rc.4 <0.3.1-0`（Web 或桌面端）。
-
 ## 文档
 
 - [产品设计](DESIGN.md)

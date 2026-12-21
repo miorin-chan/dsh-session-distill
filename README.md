@@ -25,10 +25,6 @@ V4-valid new session in the same workspace — deterministically, with zero LLM 
   `agentPreset`, `model/selection`, `workspace-root/change`, `plan/mode`, permission state,
   and the `goal/change` chain in the same workspace.
 
-## Requirements
-
-- DeepSeek Harness `>=0.3.0-rc.4 <0.3.1-0` (Web or Desktop).
-
 ## Documentation
 
 - [Product design](DESIGN.md)
