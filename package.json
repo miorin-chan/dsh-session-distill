@@ -25,7 +25,6 @@
     "index.js",
     "client.js",
     "lib/*.js",
-    "LICENSE.dsh-readonly-conversation",
     "cordis.patch.yml",
     "atlas/settings.json",
     "locale/*.json",
