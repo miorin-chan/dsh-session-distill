@@ -69,8 +69,8 @@ importers:
         specifier: 0.3.0-rc.4
         version: 0.3.0-rc.4(6e77b362bb7cf8cef525ad425a2b9de6)
       '@miorin/dsh-readonly-conversation':
-        specifier: link:../../packages/dsh-readonly-conversation
-        version: link:../../packages/dsh-readonly-conversation
+        specifier: 0.1.0
+        version: 0.1.0
       '@types/node':
         specifier: 22.20.5
         version: 22.20.5
@@ -860,6 +860,10 @@ packages:
   '@js-temporal/polyfill@0.5.1':
     resolution: {integrity: sha512-hloP58zRVCRSpgDxmqCWJNlizAlUgJFqG2ypq79DCvyv9tHjRYMDOcPFjzfl/A1/YxDvRCZz8wvZvmapQnKwFQ==}
     engines: {node: '>=12'}
+
+  '@miorin/dsh-readonly-conversation@0.1.0':
+    resolution: {integrity: sha512-umCCPehXOqE0+vmUcnXrFCYlvmuv9SgViZSf8rTSsL2jx2vSwWmzRwMTMKtNyh7hqdHTNXljGIXGkLkBEEGKiw==}
+    engines: {node: ^22.18.0 || >=24.11.0}
 
   '@standard-schema/spec@1.1.0':
     resolution: {integrity: sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==}
@@ -1797,6 +1801,8 @@ snapshots:
   '@js-temporal/polyfill@0.5.1':
     dependencies:
       jsbi: 4.3.2
+
+  '@miorin/dsh-readonly-conversation@0.1.0': {}
 
   '@standard-schema/spec@1.1.0': {}
 
