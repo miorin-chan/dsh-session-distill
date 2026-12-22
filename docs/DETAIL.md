@@ -1,1 +1,1 @@
-<!-- Preview image pending. Add the guide link once this repository is public. -->
+![Condensed preview with three levels of detail](assets/screenshots/main-en-light.png)

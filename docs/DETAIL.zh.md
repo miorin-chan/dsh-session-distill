@@ -1,1 +1,1 @@
-<!-- Preview image pending. Add the guide link once this repository is public. -->
+![提炼预览与三档详细程度](assets/screenshots/main-light.png)
