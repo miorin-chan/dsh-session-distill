@@ -1,7 +1,6 @@
 {
   "meta": {
     "title": "Destilar sesión",
-    "description": "Destila una conversación hasta cualquier turno completado en un nuevo chat estructurado del mismo espacio de trabajo en tres niveles de detalle.",
-    "detail": "docs/DETAIL.es.md"
+    "description": "Condensa una conversación, hasta cualquier turno completado, en un chat nuevo del mismo espacio de trabajo. La original no cambia y no se usa ningún modelo."
   }
 }

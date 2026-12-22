@@ -1,7 +1,6 @@
 {
   "meta": {
     "title": "Distiller la session",
-    "description": "Distille une conversation jusqu’à un tour terminé vers une nouvelle discussion structurée du même espace de travail selon trois niveaux de détail.",
-    "detail": "docs/DETAIL.fr.md"
+    "description": "Condense une conversation, jusqu’à n’importe quel tour terminé, dans une nouvelle discussion du même espace de travail. L’original reste intact et aucun modèle n’est appelé."
   }
 }

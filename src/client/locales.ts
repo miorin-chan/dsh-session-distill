@@ -290,7 +290,7 @@ export const distillLabels = {
   ru: {
     actionLabel: 'Выжимка',
     actionTooltip: 'Извлечь диалог до этого хода в новый чат',
-    commandLabel: 'Выжимка сессии',
+    commandLabel: 'Выжимка сеанса',
     commandDescription: 'Извлечь ходы в структурированный новый чат без вызова модели',
     modalTitle: 'Извлечь в новый чат',
     back: 'Назад',

@@ -1,9 +1,1 @@
-按 **骨架**、**摘要**（默认）或 **详细** 三个档位，将当前对话截至任一已完成轮次提炼为同一工作区的结构化新会话，
-原会话保持不变。
-
-提炼过程完全确定、不调用模型，点击后从触发位置平滑展开覆盖整个会话窗口，并直接复用 DSH 原生聊天界面预览每一轮消息、
-工具卡片与估算 token 节省量，兼容普通会话、ACP 托管会话与已归档会话。
-
-在任一已完成回复的 Fork 旁点击 **提炼** 图标以该轮为切点展开预览，或在输入框执行 `/distill` 默认从最后一轮开始。
-
-[详细说明](https://github.com/miorin-chan/dsh-session-distill#readme)
+<!-- Preview image pending. Add the guide link once this repository is public. -->

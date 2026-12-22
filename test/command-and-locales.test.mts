@@ -56,13 +56,13 @@ async function loadClientModule() {
 test('locale json metadata matches across all 8 languages and declares detail docs', async () => {
   for (const locale of ['en', 'zh', 'ja', 'de', 'es', 'fr', 'pt', 'ru']) {
     const raw = JSON.parse(await readFile(new URL(`locale/${locale}.json`, root), 'utf8')) as {
-      meta: { title: string; description: string; detail: string }
+      meta: { title: string; description: string; detail?: string }
     }
     assert.ok(raw.meta.title.length > 0)
     assert.ok(raw.meta.description.length > 0)
-    assert.equal(raw.meta.detail, `docs/DETAIL.${locale}.md`)
-    const detail = await readFile(new URL(raw.meta.detail, root), 'utf8')
-    assert.ok(detail.trim().length > 0)
+    const detail = locale === 'en' ? 'docs/DETAIL.md' : locale === 'zh' ? 'docs/DETAIL.zh.md' : undefined
+    assert.equal(raw.meta.detail, detail, locale)
+    if (detail !== undefined) assert.ok((await readFile(new URL(detail, root), 'utf8')).trim().length > 0, locale)
   }
 })
 

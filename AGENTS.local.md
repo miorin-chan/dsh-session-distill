@@ -7,7 +7,7 @@
 - 产品设计入口：[DESIGN.md](DESIGN.md)（中文）。
 - 使用说明：[README.md](README.md)（英文）与 [README.zh.md](README.zh.md)（中文）。
 - 文档索引：[docs/README.md](docs/README.md)。
-- 详情页短文：`docs/DETAIL.{en,zh,ja,de,es,fr,pt,ru}.md`。
+- 详情页短文：`docs/DETAIL.md`（英文）与 `docs/DETAIL.zh.md`（中文），其余语言回退到英文。
 - 版本日志：[CHANGELOG.md](CHANGELOG.md)。
 
 ## 开发与校验

@@ -1,7 +1,6 @@
 {
   "meta": {
     "title": "Sitzung destillieren",
-    "description": "Destilliert eine Unterhaltung bis zu einer abgeschlossenen Runde in drei Detailstufen in einen neuen strukturierten Chat im selben Arbeitsbereich.",
-    "detail": "docs/DETAIL.de.md"
+    "description": "Verdichtet eine Unterhaltung bis zu einer beliebigen abgeschlossenen Runde zu einem neuen Chat im selben Arbeitsbereich. Das Original bleibt unverändert, ein Modell wird nicht aufgerufen."
   }
 }
