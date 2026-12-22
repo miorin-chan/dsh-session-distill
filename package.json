@@ -1,7 +1,6 @@
 {
   "name": "@miorin/dsh-session-distill",
   "version": "0.1.0",
-  "private": true,
   "license": "MIT",
   "description": "Distill a conversation up to any completed turn into a structured new chat in the same workspace, leaving the original untouched.",
   "type": "module",
@@ -103,5 +102,17 @@
     "react-dom": "19.3.1",
     "react-test-renderer": "19.3.1",
     "typescript": "5.7.3"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/miorin-chan/dsh-session-distill.git"
+  },
+  "homepage": "https://github.com/miorin-chan/dsh-session-distill#readme",
+  "bugs": {
+    "url": "https://github.com/miorin-chan/dsh-session-distill/issues"
   }
 }
