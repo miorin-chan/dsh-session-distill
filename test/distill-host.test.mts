@@ -157,11 +157,27 @@ function makeFakeDeps(sessions: Map<string, { header: Record<string, unknown>; e
     workspaceRegistry: {
       get(id: string) {
         return id === 'ws-1'
-          ? { id: 'ws-1', path: '/repo', sessionIds: ['session-ok'], async attachSession(sid: string) { attached.push({ workspaceId: id, sessionId: sid }) } }
+          ? {
+              id: 'ws-1',
+              defaultEnvironmentId: 'env-1',
+              sessionIds: ['session-ok'],
+              async attachSession(sid: string) { attached.push({ workspaceId: id, sessionId: sid }) },
+            }
           : undefined
       },
       list() {
-        return [{ id: 'ws-1', path: '/repo', sessionIds: ['session-ok'], async attachSession(sid: string) { attached.push({ workspaceId: 'ws-1', sessionId: sid }) } }]
+        return [{
+          id: 'ws-1',
+          defaultEnvironmentId: 'env-1',
+          sessionIds: ['session-ok'],
+          async attachSession(sid: string) { attached.push({ workspaceId: 'ws-1', sessionId: sid }) },
+        }]
+      },
+      environments: {
+        mainDirectory(envId: string) {
+          if (envId !== 'env-1') throw new Error(`unknown environment: ${envId}`)
+          return '/repo'
+        },
       },
     },
     sessionController: {

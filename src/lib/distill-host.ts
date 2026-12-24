@@ -65,7 +65,7 @@ export interface NativeSessionLike {
 
 export interface WorkspaceLike {
   readonly id?: string
-  readonly path: string
+  readonly defaultEnvironmentId?: string
   readonly sessionIds?: readonly string[]
   attachSession(sessionId: string): Promise<void>
 }
@@ -92,6 +92,9 @@ export interface DistillHostDeps {
   readonly workspaceRegistry?: {
     get?(id: string): WorkspaceLike | undefined
     list?(): readonly WorkspaceLike[]
+    readonly environments?: {
+      mainDirectory?(id: string): string
+    }
   }
   readonly sessionController?: {
     resolveAgent?(sessionId: string): Promise<unknown>
@@ -285,6 +288,18 @@ function errorCodeOf(error: unknown): string | undefined {
     : undefined
 }
 
+function workspaceMainDirectory(
+  registry: DistillHostDeps['workspaceRegistry'],
+  workspace: WorkspaceLike,
+): string | undefined {
+  if (typeof workspace.defaultEnvironmentId !== 'string' || workspace.defaultEnvironmentId === '') return undefined
+  try {
+    return registry?.environments?.mainDirectory?.(workspace.defaultEnvironmentId)
+  } catch {
+    return undefined
+  }
+}
+
 function findWorkspace(
   registry: DistillHostDeps['workspaceRegistry'],
   sessionId: string,
@@ -298,7 +313,7 @@ function findWorkspace(
   }
   const list = registry.list?.() ?? []
   return list.find(item => item.sessionIds?.includes(sessionId))
-    ?? (cwd !== undefined ? list.find(item => item.path === cwd) : undefined)
+    ?? (cwd !== undefined ? list.find(item => workspaceMainDirectory(registry, item) === cwd) : undefined)
 }
 
 function presetOfObservation(observation: SessionObservation): string | undefined {
