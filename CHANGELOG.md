@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Switch Session distill on and off in Atlas Profile, or choose it with the preset **Carry context over**.
+
 ## 0.1.0
 
 - Initial release: deterministic, LLM-free `DSH Session → DSH Session` distillation across **Outline**,

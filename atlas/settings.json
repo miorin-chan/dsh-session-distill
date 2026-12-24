@@ -3,8 +3,8 @@
   "owner": "@miorin/dsh-session-distill",
   "items": [
     {
-      "id": "detail",
-      "control": "detail",
+      "id": "enabled",
+      "control": "switch",
       "group": "@miorin/dsh-atlas-profile#continue",
       "title": {
         "de": "Sitzung destillieren",
@@ -15,7 +15,37 @@
         "pt": "Destilar sessão",
         "ru": "Выжимка сеанса",
         "zh": "会话提炼"
-      }
+      },
+      "options": [
+        {
+          "id": "on",
+          "label": {
+            "de": "Ein",
+            "en": "On",
+            "es": "Activado",
+            "fr": "Activé",
+            "ja": "オン",
+            "pt": "Ativado",
+            "ru": "Вкл.",
+            "zh": "开启"
+          },
+          "target": { "enabled": true }
+        },
+        {
+          "id": "off",
+          "label": {
+            "de": "Aus",
+            "en": "Off",
+            "es": "Desactivado",
+            "fr": "Désactivé",
+            "ja": "オフ",
+            "pt": "Desativado",
+            "ru": "Выкл.",
+            "zh": "关闭"
+          },
+          "target": { "enabled": false }
+        }
+      ]
     }
   ]
 }
