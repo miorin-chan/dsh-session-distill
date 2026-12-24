@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
+- Support the DSH 0.4.0 release line.
 - Switch Session distill on and off in Atlas Profile, or choose it with the preset **Carry context over**.
 
 ## 0.1.0
