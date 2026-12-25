@@ -3,7 +3,7 @@
 - [产品设计](../DESIGN.md) — 问题定义、整窗原生预览、三档提取规则、边界与成功标准。
 - [使用说明（中文）](../README.zh.md) · [English README](../README.md)
 - [版本日志](../CHANGELOG.md)
-- [开发与校验约定](../AGENTS.local.md)
+- [开发与校验约定](../AGENTS.md)
 
 ## 模块结构
 
