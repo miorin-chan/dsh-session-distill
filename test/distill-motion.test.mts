@@ -485,6 +485,8 @@ test('injected stylesheet aligns dock card elevation stroke, width axis, title i
   assert.match(css, /\.dsh-distill-stage > \*\s*\{[^}]*--dsh-distill-content-width:[^}]*--dsh-chat-user-width/s)
   assert.match(css, /\.dsh-distill-title-input\s*\{[^}]*border:\s*0\.5px solid transparent;[^}]*font:\s*var\(--dsw-font-s-strong-14\);/s)
   assert.match(css, /\.dsh-distill-title-input:focus\s*\{/)
+  // One class ties with the host button's own padding, and the host stylesheet loads later.
+  assert.match(css, /\.dsh-distill-header \.dsh-distill-back\s*\{[^}]*padding:\s*0;/s)
   assert.equal(css.includes('.dsh-distill-title-input:focus-visible'), false)
   assert.equal(css.includes('.dsh-distill-stat-pill'), false)
   assert.equal(css.includes('.dsh-distill-error'), false)

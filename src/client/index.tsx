@@ -148,7 +148,8 @@ const DISTILL_STYLES = `
   border-bottom: 0.5px solid var(--dsw-alias-border-l3);
   background: var(--dsw-alias-bg-base);
 }
-.dsh-distill-back {
+/* The header in the selector outranks the host button's own padding, which would squeeze the icon. */
+.dsh-distill-header .dsh-distill-back {
   width: 28px;
   padding: 0;
   flex: none;

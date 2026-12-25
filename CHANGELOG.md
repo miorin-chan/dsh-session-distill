@@ -3,6 +3,7 @@
 ## 0.1.1
 
 - Support the DSH 0.4.0 release line.
+- Show the back arrow in the preview header at full size; the host button style used to squeeze it to half its width.
 - Switch Session distill on and off in Atlas Profile, or choose it with the preset **Carry context over**.
 
 ## 0.1.0
