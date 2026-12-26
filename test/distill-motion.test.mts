@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { test } from 'node:test'
-import vm from 'node:vm'
+import { createTestContext, loadClientBundle } from '@miorin/dsh-plugin-test-kit'
 import * as React from 'react'
 import * as jsxRuntime from 'react/jsx-runtime'
 import { formatDistillPreviewSessionId } from '../lib/distill-protocol.js'
@@ -37,8 +36,18 @@ interface HarnessOptions {
 
 const MODAL_SELECTOR = '[role="dialog"][aria-modal="true"], [data-menu-popup]'
 
+function setGlobalValue(key: string, value: unknown): PropertyDescriptor | undefined {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, key)
+  Object.defineProperty(globalThis, key, { value, configurable: true, writable: true })
+  return prev
+}
+
+function restoreGlobalValue(key: string, descriptor: PropertyDescriptor | undefined): void {
+  if (descriptor !== undefined) Object.defineProperty(globalThis, key, descriptor)
+  else Reflect.deleteProperty(globalThis, key)
+}
+
 async function mountClientHarness(options: HarnessOptions = {}) {
-  const code = await readFile(new URL('client.js', root), 'utf8')
   const styles: { dataset: Record<string, string>; textContent: string; removed: boolean; remove: () => void }[] = []
   const windowListeners = new Map<string, Set<(event: Record<string, unknown>) => void>>()
   const documentListeners = new Map<string, Set<(event: Record<string, unknown>) => void>>()
@@ -105,7 +114,6 @@ async function mountClientHarness(options: HarnessOptions = {}) {
     },
   }
 
-  let loaded: { id: string; factory: (req: (id: string) => unknown) => Record<string, unknown> } | undefined
   const mockWindow = {
     innerWidth: 1280,
     innerHeight: 900,
@@ -123,23 +131,14 @@ async function mountClientHarness(options: HarnessOptions = {}) {
     removeEventListener(type: string, fn: (event: Record<string, unknown>) => void) {
       windowListeners.get(type)?.delete(fn)
     },
-    __ModuleLoader__: {
-      load(payload: typeof loaded) { loaded = payload },
-    },
   }
 
-  vm.runInNewContext(code, {
-    window: mockWindow,
-    document: mockDocument,
-    URLSearchParams,
-    AbortController,
-    DOMException,
-    setTimeout,
-    clearTimeout,
-    fetch: options.fetch ?? (() => new Promise<Response>(() => {})),
-  })
-
-  assert.equal(loaded?.id, '@miorin/dsh-session-distill')
+  const savedGlobals = [
+    ['window', setGlobalValue('window', mockWindow)],
+    ['document', setGlobalValue('document', mockDocument)],
+    ['fetch', setGlobalValue('fetch', options.fetch ?? (() => new Promise<Response>(() => {})))],
+    ['IS_REACT_ACT_ENVIRONMENT', setGlobalValue('IS_REACT_ACT_ENVIRONMENT', true)],
+  ] as const
 
   const Button = (props: Record<string, unknown>) => React.createElement('button', props, props.children as React.ReactNode)
   const Checkbox = (props: Record<string, unknown>) => React.createElement('input', { type: 'checkbox', ...props })
@@ -152,54 +151,30 @@ async function mountClientHarness(options: HarnessOptions = {}) {
   const Icon = () => React.createElement('svg')
   const IconWarningOutlineRegular = () => React.createElement('svg', { 'data-warning-icon': '' })
 
-  const mod = loaded!.factory(id => {
-    if (id === 'react') return React
-    if (id === 'react/jsx-runtime') return jsxRuntime
-    if (id === '@deepseek-ai/dsh-client-ui-primitives') {
-      return {
-        Button,
-        Checkbox,
-        IconChevronDownOutlineRegular: Icon,
-        IconChevronLeftOutlineRegular: Icon,
-        IconWarningOutlineRegular,
-        Menu,
-        SegmentedControl,
-        StateDot,
-        Tag,
-        Toast,
-        Tooltip,
-        focusWithoutRing: () => {},
-        isBehindModal: () => behindModal,
-        modalSelector: MODAL_SELECTOR,
-      }
-    }
-    throw new Error(`unexpected require: ${id}`)
-  }) as { apply: (ctx: unknown) => void }
-
-  const components = new Map<string, React.ComponentType<Record<string, unknown>>>()
-  const disposers: (() => void)[] = []
-
-  mod.apply({
-    locale: {
-      register: () => () => {},
-      getSnapshot: () => ({ current: 'en' }),
+  const bundle = loadClientBundle(new URL('client.js', root), {
+    expectedId: '@miorin/dsh-session-distill',
+    react: React,
+    jsxRuntime,
+    primitiveOverrides: {
+      Button,
+      Checkbox,
+      IconChevronDownOutlineRegular: Icon,
+      IconChevronLeftOutlineRegular: Icon,
+      IconWarningOutlineRegular,
+      Menu,
+      SegmentedControl,
+      StateDot,
+      Tag,
+      Toast,
+      Tooltip,
+      focusWithoutRing: () => {},
+      isBehindModal: () => behindModal,
+      modalSelector: MODAL_SELECTOR,
     },
-    slots: {
-      inject: (_name: string, fn: () => () => void) => {
-        const stop = fn()
-        disposers.push(stop)
-        return stop
-      },
-      register: (opts: { name: string }, component: React.ComponentType<Record<string, unknown>>) => {
-        components.set(opts.name, component)
-        return () => {}
-      },
-    },
-    effect: (fn: () => () => void) => {
-      disposers.push(fn())
-    },
-    get: () => undefined,
   })
+
+  const ctx = createTestContext({ activeLocale: 'en' })
+  bundle.plugin.apply(ctx)
 
   return {
     styles,
@@ -213,9 +188,9 @@ async function mountClientHarness(options: HarnessOptions = {}) {
     get overlayQueries() { return overlayQueries },
     setForegroundModal(next: boolean) { foregroundModal = next },
     setBehindModal(next: boolean) { behindModal = next },
-    ActionButton: components.get('conversation.chat.assistant-actions')!,
-    OverlayHost: components.get('shell.overlay')!,
-    NativeConversation: components.get('dshSessionDistill.conversation')!,
+    ActionButton: ctx.slots.require('conversation.chat.assistant-actions').component as React.ComponentType<Record<string, unknown>>,
+    OverlayHost: ctx.slots.require('shell.overlay').component as React.ComponentType<Record<string, unknown>>,
+    NativeConversation: ctx.slots.require('dshSessionDistill.conversation').component as React.ComponentType<Record<string, unknown>>,
     dispatchWindowKey(key: string, target: unknown = null) {
       const event = {
         key,
@@ -228,8 +203,16 @@ async function mountClientHarness(options: HarnessOptions = {}) {
       for (const fn of [...(windowListeners.get('keydown') ?? [])]) fn(event)
       return event
     },
-    dispose() {
-      for (const stop of disposers.reverse()) stop()
+    async dispose() {
+      try {
+        await ctx.dispose()
+        ctx.assertClean()
+      } finally {
+        for (let i = savedGlobals.length - 1; i >= 0; i--) {
+          const [key, descriptor] = savedGlobals[i]!
+          restoreGlobalValue(key, descriptor)
+        }
+      }
     },
   }
 }
