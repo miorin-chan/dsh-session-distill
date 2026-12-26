@@ -10,6 +10,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-session-query'
+import { registerFetchRoutes } from '@miorin/dsh-http-bridge/host'
 import {
   createDistillHostHandlers,
   DISTILL_CREATE_PATH,
@@ -50,23 +51,28 @@ export function apply(ctx: Context): void {
   })
 
   ctx.effect(() => {
-    const offPreview = ctx.connection.fetch.register({
-      path: DISTILL_PREVIEW_PATH,
-      methods: ['GET'],
-      requestBody: 'buffered',
-      fetch: handlePreview,
-    })
-    const offPreviewSession = ctx.connection.fetch.register({
-      path: DISTILL_PREVIEW_SESSION_PATH,
-      methods: ['POST'],
-      requestBody: 'buffered',
-      fetch: handlePreviewSession,
-    })
-    const offCreate = ctx.connection.fetch.register({
-      path: DISTILL_CREATE_PATH,
-      methods: ['POST'],
-      requestBody: 'buffered',
-      fetch: handleCreate,
+    const offRoutes = registerFetchRoutes(ctx.connection, [
+      {
+        path: DISTILL_PREVIEW_PATH,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        handle: request => handlePreview(request),
+      },
+      {
+        path: DISTILL_PREVIEW_SESSION_PATH,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        handle: request => handlePreviewSession(request),
+      },
+      {
+        path: DISTILL_CREATE_PATH,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        handle: request => handleCreate(request),
+      },
+    ], {
+      signal: lifetime.signal,
+      description: 'dsh-session-distill: host routes',
     })
     const on = (ctx as { on?: (event: string, listener: (...args: unknown[]) => unknown) => () => void }).on
     const offPreStep = typeof on === 'function'
@@ -82,9 +88,7 @@ export function apply(ctx: Context): void {
       offPreStep?.()
       lifetime.abort()
       disposePreviews()
-      offCreate()
-      offPreviewSession()
-      offPreview()
+      return offRoutes()
     }
   }, 'dsh-session-distill: host routes')
 }

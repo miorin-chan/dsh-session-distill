@@ -4,3 +4,4 @@ allowBuilds:
 minimumReleaseAgeExclude:
   - '@miorin/dsh-plugin-test-kit@0.1.1'
   - '@miorin/dsh-readonly-conversation@0.1.0'
+  - '@miorin/dsh-http-bridge@0.1.0'

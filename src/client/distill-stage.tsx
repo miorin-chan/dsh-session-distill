@@ -48,6 +48,7 @@ import {
   modalSelector,
   type SegmentedControlOption,
 } from '@deepseek-ai/dsh-client-ui-primitives'
+import { fetchBridge } from '@miorin/dsh-http-bridge/client'
 import { DISTILL_NATIVE_SELECTOR, distillGuard, inLayer } from './controls.js'
 import {
   DISTILL_CREATE_PATH,
@@ -271,10 +272,10 @@ function mainRetainedSessionId(sessions: ISessions | undefined): string | undefi
 }
 
 function releasePreviewOnHost(previewSessionId: string): void {
-  void fetch(DISTILL_PREVIEW_SESSION_PATH, {
+  void fetchBridge(DISTILL_PREVIEW_SESSION_PATH, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ action: 'release', previewSessionId }),
+    headers: { Accept: 'application/json' },
+    json: { action: 'release', previewSessionId },
     keepalive: true,
   }).catch(() => {})
 }
@@ -591,18 +592,18 @@ export function DistillStage({
     | { readonly ok: false; readonly errorText: string }
     | undefined
   > => {
-    const params = new URLSearchParams({
-      sessionId: request.sessionId,
-      locale,
-      level: nextLevel,
-      historyMode: nextMode,
-    })
-    if (request.anchorMessageId !== undefined && request.anchorMessageId !== '') {
-      params.set('anchorMessageId', request.anchorMessageId)
-    }
     try {
-      const response = await fetch(`${DISTILL_PREVIEW_PATH}?${params.toString()}`, {
+      const response = await fetchBridge(DISTILL_PREVIEW_PATH, {
         method: 'GET',
+        query: {
+          sessionId: request.sessionId,
+          locale,
+          level: nextLevel,
+          historyMode: nextMode,
+          ...(request.anchorMessageId !== undefined && request.anchorMessageId !== ''
+            ? { anchorMessageId: request.anchorMessageId }
+            : {}),
+        },
         headers: { Accept: 'application/json' },
         signal,
       })
@@ -704,11 +705,11 @@ export function DistillStage({
     setSwitchingPreview(true)
     setSubmitError(undefined)
 
-    void fetch(DISTILL_PREVIEW_SESSION_PATH, {
+    void fetchBridge(DISTILL_PREVIEW_SESSION_PATH, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: { Accept: 'application/json' },
       signal: controller.signal,
-      body: JSON.stringify({
+      json: {
         action: 'update',
         sessionId: request.sessionId,
         level,
@@ -716,7 +717,7 @@ export function DistillStage({
         historyMode,
         ...(titleRef.current.trim() === '' ? {} : { title: titleRef.current.trim() }),
         locale,
-      }),
+      },
     }).then(async response => {
       const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewSessionResponse> & { error?: string } | undefined
       if (!isCurrent()) {
@@ -796,10 +797,10 @@ export function DistillStage({
     setSubmitError(undefined)
     const activePreviewId = displayedRef.current?.id
     try {
-      const response = await fetch(DISTILL_CREATE_PATH, {
+      const response = await fetchBridge(DISTILL_CREATE_PATH, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({
+        headers: { Accept: 'application/json' },
+        json: {
           sessionId: request.sessionId,
           level,
           throughTurn,
@@ -810,7 +811,7 @@ export function DistillStage({
             ? { workspaceId: request.workspaceId ?? preview.workspaceId }
             : {}),
           ...(activePreviewId === undefined ? {} : { previewSessionId: activePreviewId }),
-        }),
+        },
       })
       const payload = await response.json().catch(() => undefined) as Partial<DistillCreateResponse> & { error?: string } | undefined
       if (!aliveRef.current) return
