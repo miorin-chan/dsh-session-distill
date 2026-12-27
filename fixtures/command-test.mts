@@ -8,10 +8,10 @@ import type { CommandDescriptor, PopupState } from '@deepseek-ai/dsh-client-ui-c
 import type {
   ArbitrateKey, BeginCommandRequest, CommandClaim, ConsumeTokenRequest, InputTriggerSource,
   MenuState, SubmitAttachment, TokenSpan,
-} from '@deepseek-ai/dsh-client-ui-input-trigger/client'
+} from '@deepseek-ai/dsh-client-input-trigger/client'
 
 type Commands = typeof import('@deepseek-ai/dsh-client-ui-commands/client')
-type Triggers = typeof import('@deepseek-ai/dsh-client-ui-input-trigger/client')
+type Triggers = typeof import('@deepseek-ai/dsh-client-input-trigger/client')
 type Context = ConstructorParameters<Commands['CommandUiRuntime']>[0]
 type Dispose = () => void
 type Result = { kind: 'success'; text?: string } | { kind: 'error'; text: string }
@@ -36,24 +36,27 @@ function snapshotStore<T>(value: T) {
   }
 }
 
-/** Run the two published /client entries through their own module factories. */
+/** Run the published /client entries through their own module factories. */
 function loadClients(root: string | undefined, errors: unknown[][]) {
   const require = createRequire(root ? resolve(root, 'package.json') : import.meta.url)
-  const names = ['@deepseek-ai/dsh-client-ui-commands', '@deepseek-ai/dsh-client-ui-input-trigger']
+  const names = ['@deepseek-ai/dsh-client-commands', '@deepseek-ai/dsh-client-ui-commands', '@deepseek-ai/dsh-client-input-trigger']
   const versions = names.map(name => {
     try { return require(`${name}/package.json`).version as string }
     catch (cause) {
-      throw new Error(`Cannot load ${name}. Set DSH_COMMAND_TEST_ROOT to a project with both DSH UI packages and React.`, { cause })
+      throw new Error(`Cannot load ${name}. Set DSH_COMMAND_TEST_ROOT to a project with the DSH client packages and React.`, { cause })
     }
   })
-  assert.equal(versions[0], versions[1], `DSH client versions differ: ${versions.join(' / ')}`)
+  assert.ok(versions.every(v => v === versions[0]), `DSH client versions differ: ${versions.join(' / ')}`)
   const modules: Record<string, unknown> = {
     react: require('react'), 'react/jsx-runtime': require('react/jsx-runtime'),
     '@deepseek-ai/dsh-client-ui-primitives/client': {},
     '@deepseek-ai/dsh-client-store': { createSnapshotStore: snapshotStore },
     '@deepseek-ai/cordis': { Service: class {
       ctx: unknown
-      constructor(ctx: unknown) { this.ctx = ctx }
+      constructor(ctx: { provide?: (name: string, value: unknown) => void }, name?: string) {
+        this.ctx = ctx
+        if (typeof name === 'string') ctx.provide?.(name, this)
+      }
     } },
   }
   function load<T>(name: string): T {
@@ -70,7 +73,8 @@ function loadClients(root: string | undefined, errors: unknown[][]) {
     assert.ok(client, `${name} did not register its client factory`)
     return client
   }
-  return { commands: load<Commands>(names[0]), triggers: load<Triggers>(names[1]), version: versions[0] }
+  modules['@deepseek-ai/dsh-client-commands/client'] = load(names[0])
+  return { commands: load<Commands>(names[1]), triggers: load<Triggers>(names[2]), version: versions[0] }
 }
 
 export function createCommandTest(options: CommandTestOptions = {}) {
@@ -100,9 +104,6 @@ export function createCommandTest(options: CommandTestOptions = {}) {
       return text.replace(/\{(\w+)\}/g, (part, name) => String(params?.[name] ?? part))
     },
   }
-  // Register the real built-in command dictionary without mounting React slots.
-  commands.apply({ locale, effect, plugin() {}, inject() {} } as unknown as Context)
-
   const notices: string[] = []
   const requests: Request[] = []
   const results: Result[] = []
@@ -168,7 +169,12 @@ export function createCommandTest(options: CommandTestOptions = {}) {
     using: (_id: string, _opts: unknown, run: (ref: { binding: typeof binding }) => unknown) => run({ binding }),
   }
   const services: Record<string, unknown> = { locale, sessions }
-  const ctx = { effect, on, remote, get: (key: string) => services[key], events: { dispatch: () => [] } } as unknown as Context
+  const ctx = {
+    locale, effect, on, remote, plugin() {}, inject() {},
+    provide: (name: string, value: unknown) => { services[name] = value },
+    get: (key: string) => services[key],
+    events: { dispatch: () => [] },
+  } as unknown as Context
   const registry = new triggers.InputTriggerService(ctx)
   const sources = new Set<InputTriggerSource>()
   const inputTriggers = {
@@ -180,7 +186,10 @@ export function createCommandTest(options: CommandTestOptions = {}) {
     sessionOf: registry.sessionOf.bind(registry),
   }
   services.inputTriggers = inputTriggers
-  const commandUi = new commands.CommandUiRuntime(ctx)
+  // Register the real built-in command dictionary and CommandUiRuntime without mounting React slots.
+  commands.apply(ctx)
+  const commandUi = services.commandUi as InstanceType<Commands['CommandUiRuntime']>
+  assert.ok(commandUi instanceof commands.CommandUiRuntime)
   const controller = registry.sessionOf(actx)
   assert.ok(controller instanceof triggers.InputTriggerController)
   const popup = commandUi.popupFor(actx)
