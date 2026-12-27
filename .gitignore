@@ -1,6 +1,7 @@
 /node_modules/
 /index.js
 /client.js
+/client.js.map
 /lib/
 /scripts/build.mjs
 /scripts/sync-types.mjs
