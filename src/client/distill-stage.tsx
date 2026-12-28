@@ -20,7 +20,6 @@ import {
   useState,
   type CSSProperties,
   type ReactNode,
-  type RefObject,
 } from 'react'
 import { prefersReducedMotion } from '@miorin/dsh-client-micro-ui/media'
 import { createPortal } from '@miorin/dsh-client-micro-ui/portal'
@@ -266,31 +265,34 @@ function samePortals(left: readonly RowPortalDescriptor[], right: readonly RowPo
 }
 
 function isDistillControlNode(node: Node): boolean {
-  return node.nodeType === 1 && (node as Element).closest('.dsh-distill-row-controls') !== null
+  const el = node.nodeType === 1 ? (node as Element) : node.parentElement
+  return el !== null && typeof el.closest === 'function' && el.closest('.dsh-distill-row-controls') !== null
 }
 
 function DistillInlineControls({
-  rootRef,
+  root,
   useChat,
   bindings,
   t,
 }: {
-  readonly rootRef: RefObject<HTMLDivElement | null>
+  readonly root: HTMLDivElement
   readonly useChat: UseChat
   readonly bindings: DistillInlineBindings
   readonly t: DistillT
 }) {
-  const nodeStore = useChat(snapshot => snapshot.nodes)
+  const chatSnapshot = useChat(snapshot => snapshot)
+  const nodeStore = chatSnapshot?.nodes
   const [portals, setPortals] = useState<readonly RowPortalDescriptor[]>([])
 
   useLayoutEffect(() => {
-    const root = rootRef.current
-    if (root === null || root.nodeType !== 1) return
+    if (typeof root.querySelectorAll !== 'function') return
+    const markedRows = new Set<Element>()
     const markedThink = new Set<Element>()
 
     const scan = (): void => {
       const next: RowPortalDescriptor[] = []
       const seenTurns = new Set<number>()
+      const stillMarkedRows = new Set<Element>()
       const stillMarkedThink = new Set<Element>()
 
       for (const el of root.querySelectorAll<HTMLElement>('[data-chat-turn]')) {
@@ -298,34 +300,43 @@ function DistillInlineControls({
         const sourceTurn = Number.isSafeInteger(emittedTurn) && emittedTurn >= 1
           ? bindings.previewTurns[emittedTurn - 1]
           : undefined
-        if (sourceTurn === undefined) {
-          el.removeAttribute('data-distill-turn-off')
-          el.removeAttribute('data-distill-disp')
-          continue
-        }
+        if (sourceTurn === undefined) continue
+
         const turnIncluded = bindings.isTurnIncluded(sourceTurn)
         if (turnIncluded) el.removeAttribute('data-distill-turn-off')
-        else el.setAttribute('data-distill-turn-off', '')
+        else {
+          el.setAttribute('data-distill-turn-off', '')
+          stillMarkedRows.add(el)
+          markedRows.add(el)
+        }
 
         const nodeKey = el.dataset.chatNodeKey
         if (!nodeKey) continue
         const flowKind = el.dataset.chatFlowKind ?? ''
         if (NON_ITEM_FLOW_KINDS.has(flowKind)) {
           el.removeAttribute('data-distill-disp')
+          el.removeAttribute('data-distill-row')
           continue
         }
         const groupPart = el.dataset.chatGroupPart || undefined
-        const node = nodeStore.get(nodeKey) as { readonly id?: string; readonly data?: unknown } | undefined
+        const node = nodeStore?.get(nodeKey) as { readonly id?: string; readonly data?: unknown } | undefined
         const { itemId, inlineThinkId } = bindings.resolveNodeItemId(sourceTurn, flowKind, groupPart, node)
         const isTurnLead = !seenTurns.has(sourceTurn) && (itemId !== undefined || flowKind === 'user' || flowKind === 'steering')
         if (isTurnLead) seenTurns.add(sourceTurn)
 
         const rawDisp = itemId !== undefined ? bindings.itemDisposition(sourceTurn, itemId) : undefined
         const disp = rawDisp === undefined ? undefined : (turnIncluded ? rawDisp : 'drop')
-        if (disp !== undefined) el.setAttribute('data-distill-disp', disp)
-        else el.removeAttribute('data-distill-disp')
+        if (disp !== undefined) {
+          el.setAttribute('data-distill-disp', disp)
+          stillMarkedRows.add(el)
+          markedRows.add(el)
+        } else el.removeAttribute('data-distill-disp')
 
-        if (isTurnLead || itemId !== undefined) {
+        const hasRowPortal = isTurnLead || itemId !== undefined
+        if (hasRowPortal) {
+          el.setAttribute('data-distill-row', '')
+          stillMarkedRows.add(el)
+          markedRows.add(el)
           next.push({
             key: `${nodeKey}:${groupPart ?? ''}`,
             target: el,
@@ -335,7 +346,7 @@ function DistillInlineControls({
             ...(itemId === undefined ? {} : { itemId }),
             ...(disp === undefined ? {} : { disp }),
           })
-        }
+        } else el.removeAttribute('data-distill-row')
 
         if (inlineThinkId !== undefined) {
           const thinkWrapper = el.querySelector('[data-disclosure-row]')?.parentElement
@@ -356,6 +367,15 @@ function DistillInlineControls({
               ...(thinkDisp === undefined ? {} : { disp: thinkDisp }),
             })
           }
+        }
+      }
+
+      for (const stale of markedRows) {
+        if (!stillMarkedRows.has(stale)) {
+          stale.removeAttribute('data-distill-row')
+          stale.removeAttribute('data-distill-disp')
+          stale.removeAttribute('data-distill-turn-off')
+          markedRows.delete(stale)
         }
       }
 
@@ -382,12 +402,17 @@ function DistillInlineControls({
     observer.observe(root, { childList: true, subtree: true })
     return () => {
       observer.disconnect()
+      for (const stale of markedRows) {
+        stale.removeAttribute('data-distill-row')
+        stale.removeAttribute('data-distill-disp')
+        stale.removeAttribute('data-distill-turn-off')
+      }
       for (const stale of markedThink) {
         stale.removeAttribute('data-distill-think-inline')
         stale.removeAttribute('data-distill-disp')
       }
     }
-  }, [bindings, nodeStore, rootRef])
+  }, [bindings, chatSnapshot, root])
 
   return (
     <>
@@ -451,7 +476,7 @@ export function NativeDistillConversation({
   renderFactorySlot,
   t,
 }: PropsRuntime<typeof DISTILL_CONVERSATION_SLOT> & PropsRenderFactories & PropsLocale<typeof DISTILL_NS>) {
-  const rootRef = useRef<HTMLDivElement>(null)
+  const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null)
   const state = useSession((snapshot: SessionSnapshot) => snapshot.openState)
   if (sessionId !== target || state === 'error') return failure
   if (state !== 'open') {
@@ -464,7 +489,7 @@ export function NativeDistillConversation({
   }
   return (
     <div
-      ref={rootRef}
+      ref={setRootEl}
       className="dsh-distill-native"
       data-show-omitted={bindings?.showOmitted ? '' : undefined}
     >
@@ -474,8 +499,8 @@ export function NativeDistillConversation({
         hero: false,
         onWorkspaceSelected: async () => {},
       }, { slots: { views: Chat }, fallback: failure })}
-      {bindings !== undefined && typeof useChat === 'function' ? (
-        <DistillInlineControls rootRef={rootRef} useChat={useChat} bindings={bindings} t={t} />
+      {rootEl !== null && bindings !== undefined && typeof useChat === 'function' ? (
+        <DistillInlineControls root={rootEl} useChat={useChat} bindings={bindings} t={t} />
       ) : null}
     </div>
   )

@@ -239,7 +239,7 @@ const DISTILL_STYLES = `
 }
 
 /* Inline turn & item toggles fused directly onto rendered ChatView rows. */
-.dsh-distill-native :is([data-chat-node-key][data-distill-disp], [data-distill-think-inline]) {
+.dsh-distill-native :is([data-distill-row], [data-chat-node-key][data-distill-disp], [data-distill-think-inline]) {
   position: relative;
 }
 .dsh-distill-row-controls {
@@ -261,24 +261,24 @@ const DISTILL_STYLES = `
   top: -4px;
   inset-inline-end: 0;
 }
-.dsh-distill-native :is([data-chat-node-key]:focus-within, [data-distill-think-inline]:focus-within) > .dsh-distill-row-controls,
-.dsh-distill-native[data-show-omitted] :is([data-distill-disp="drop"], [data-distill-disp="fold"], [data-distill-turn-off]) > .dsh-distill-row-controls {
-  opacity: 1;
-  pointer-events: auto;
-}
 @media (hover: hover) {
-  .dsh-distill-native :is([data-chat-node-key]:hover, [data-distill-think-inline]:hover) > .dsh-distill-row-controls {
+  .dsh-distill-native :is([data-distill-row]:hover, [data-distill-think-inline]:hover) > .dsh-distill-row-controls {
     opacity: 1;
     pointer-events: auto;
   }
 }
 @media (hover: none) {
-  .dsh-distill-native :is([data-chat-node-key], [data-distill-think-inline]) > .dsh-distill-row-controls {
+  .dsh-distill-native :is([data-distill-row], [data-distill-think-inline]) > .dsh-distill-row-controls {
     opacity: 1;
     pointer-events: auto;
   }
 }
-.dsh-distill-native[data-show-omitted] :is([data-chat-node-key][data-distill-disp="drop"], [data-chat-flow-kind="turn-process"][data-distill-turn-off], [data-chat-flow-kind="turn-tail"][data-distill-turn-off]) > :not(.dsh-distill-row-controls) {
+.dsh-distill-native :is([data-distill-row]:focus-within, [data-distill-think-inline]:focus-within) > .dsh-distill-row-controls,
+.dsh-distill-native[data-show-omitted] :is([data-distill-row], [data-distill-think-inline]) > .dsh-distill-row-controls {
+  opacity: 1;
+  pointer-events: auto;
+}
+.dsh-distill-native[data-show-omitted] :is([data-chat-node-key][data-distill-disp="drop"], [data-distill-row][data-distill-turn-off], [data-chat-flow-kind="turn-process"][data-distill-turn-off], [data-chat-flow-kind="turn-tail"][data-distill-turn-off], [data-distill-think-inline][data-distill-disp="drop"]) > :not(.dsh-distill-row-controls) {
   opacity: 0.36;
 }
 .dsh-distill-native[data-show-omitted] [data-chat-node-key][data-distill-disp="fold"] > :not(.dsh-distill-row-controls) {
