@@ -16,5 +16,6 @@
 - `src/client/commands.ts` — `/distill` 客户端动作命令注册。
 - `src/client/controls.ts` — 基于 `@miorin/dsh-readonly-conversation` 的嵌入式预览只读守卫配置（仅复制、
   隐藏原生输入区、文档级捕获）与舞台 `Escape` 弹层判定。
+- `src/client/distill-outline.tsx` — 按需展开的两级轮次与条目勾选大纲栏。
 - `src/client/distill-stage.tsx` — 覆盖会话窗口的平滑缩放预览舞台、原生 `ChatView` 挂载与底部控制卡片。
 - `src/client/index.tsx` — `conversation.chat.assistant-actions` 按钮、命令、`shell.overlay` 宿主与样式注册。

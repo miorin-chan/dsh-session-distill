@@ -1215,3 +1215,253 @@ test('previewAndBuildDistilled matches separate analyze/build, handles duplicate
   const rescuedImg = (rescuedUser[1].content as Record<string, unknown>[]).find(b => b.type === 'image')
   assert.equal(rescuedImg?.offloaded, true, 'image/offload on rescued human prompt must survive compacted mode')
 })
+
+test('analyzeSessionForDistill exposes chronological item catalogs without ephemeral snapshots', () => {
+  let seq = 0
+  const next = (e: Omit<RawSessionEvent, 'seq'>): RawSessionEvent => ({ ...e, seq: seq++ })
+  const events: RawSessionEvent[] = [
+    next({ type: 'turn/start', data: { turn: 1 } }),
+    next({ type: 'step/start', data: { turn: 1, step: 1 } }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'env-1', role: 'user', source: { kind: 'runtime-context', form: 'snapshot' }, content: [{ type: 'text', text: 'SNAPSHOT_NOISE' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Check tests' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'n1', role: 'user', source: { kind: 'model-selection', form: 'notice' }, content: [{ type: 'text', text: 'Model switched' }] },
+    }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 1,
+        message: {
+          id: 'a1-mid', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' },
+          content: [
+            { type: 'reasoning', text: 'Inspecting sample.ts first.' },
+            { type: 'text', text: 'Reading file now.' },
+            { type: 'tool-call', id: 'c-read', name: 'read', arguments: JSON.stringify({ file_path: '/repo/sample.ts' }) },
+            { type: 'tool-call', id: 'c-fail', name: 'bash', arguments: JSON.stringify({ command: 'npm test', description: 'Run suite' }) },
+            { type: 'tool-call', id: 'c-ask', name: 'ask_user_question', arguments: JSON.stringify({ questions: [] }) },
+          ],
+        },
+      },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c-read', name: 'read', arguments: JSON.stringify({ file_path: '/repo/sample.ts' }) } }),
+    next({ type: 'tool/result', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'r1', role: 'tool', source: { kind: 'tool', callId: 'c-read' }, toolCallId: 'c-read', isError: false, content: [{ type: 'text', text: 'export const x = 1' }] } } }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c-fail', name: 'bash', arguments: JSON.stringify({ command: 'npm test', description: 'Run suite' }) } }),
+    next({ type: 'tool/result', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'r2', role: 'tool', source: { kind: 'tool', callId: 'c-fail' }, toolCallId: 'c-fail', isError: false, content: [{ type: 'text', text: 'FAIL\n[exit code: 1]' }] } } }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c-ask', name: 'ask_user_question', arguments: JSON.stringify({ questions: [] }) } }),
+    next({ type: 'tool/result', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'r3', role: 'tool', source: { kind: 'tool', callId: 'c-ask' }, toolCallId: 'c-ask', isError: false, content: [{ type: 'text', text: '{}' }] } } }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 2,
+        message: { id: 'a1-final', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'Found the issue.' }] },
+      },
+    }),
+    next({ type: 'step/end', data: { turn: 1, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+  ]
+
+  const preview = analyzeSessionForDistill(events, { sessionId: 's-items', cwd: '/repo', locale: 'en' })
+  const items = preview.turns[0]!.items
+  assert.ok(items)
+  assert.equal(items.some(item => item.label.includes('SNAPSHOT_NOISE')), false)
+  assert.deepEqual(items.map(item => item.id), [
+    't1:in:1',
+    't1:in:2',
+    't1:think',
+    't1:out:1',
+    't1:tool:1',
+    't1:tool:2',
+    't1:tool:3',
+    't1:out:2',
+  ])
+  assert.deepEqual(items[0]!.defaults, { outline: 'keep', summary: 'keep', detailed: 'keep' })
+  assert.deepEqual(items[1]!.defaults, { outline: 'drop', summary: 'drop', detailed: 'keep' })
+  assert.deepEqual(items[2]!.defaults, { outline: 'drop', summary: 'drop', detailed: 'keep' })
+  assert.deepEqual(items[4]!.defaults, { outline: 'drop', summary: 'fold', detailed: 'keep' })
+  assert.deepEqual(items[5]!.defaults, { outline: 'drop', summary: 'keep', detailed: 'keep' })
+  assert.deepEqual(items[6]!.defaults, { outline: 'keep', summary: 'keep', detailed: 'keep' })
+  assert.equal(items[7]!.kind === 'assistant' && items[7]!.closing, true)
+})
+
+test('non-contiguous turn selection renumbers V4 turns densely and carries goal/change without leaking past last selected turn', () => {
+  let seq = 0
+  const next = (e: Omit<RawSessionEvent, 'seq'>): RawSessionEvent => ({ ...e, seq: seq++ })
+  const events: RawSessionEvent[] = [
+    next({ type: 'turn/start', data: { turn: 1 } }),
+    next({ type: 'step/start', data: { turn: 1, step: 1 } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'TURN_ONE' }] } }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'ANS_ONE' }] } } }),
+    next({ type: 'step/end', data: { turn: 1, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+
+    next({ type: 'turn/start', data: { turn: 2 } }),
+    next({ type: 'step/start', data: { turn: 2, step: 1 } }),
+    next({ type: 'goal/change', data: { goal: 'GOAL_FROM_SKIPPED_T2' } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'TURN_TWO_SKIPPED' }] } }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 2, step: 1, message: { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'ANS_TWO_SKIPPED' }] } } }),
+    next({ type: 'step/end', data: { turn: 2, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }),
+
+    next({ type: 'turn/start', data: { turn: 3 } }),
+    next({ type: 'step/start', data: { turn: 3, step: 1 } }),
+    next({ type: 'model/selection', data: { provider: 'mock', model: 'turn3-model' } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u3', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'TURN_THREE' }] } }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 3, step: 1, message: { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'ANS_THREE' }] } } }),
+    next({ type: 'step/end', data: { turn: 3, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } }),
+
+    next({ type: 'turn/start', data: { turn: 4 } }),
+    next({ type: 'step/start', data: { turn: 4, step: 1 } }),
+    next({ type: 'goal/change', data: { goal: 'GOAL_AFTER_CUTPOINT' } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u4', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'TURN_FOUR_EXCLUDED' }] } }),
+    next({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 4, step: 1, message: { id: 'a4', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'ANS_FOUR_EXCLUDED' }] } } }),
+    next({ type: 'step/end', data: { turn: 4, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } }),
+  ]
+
+  const built = buildDistilledSessionEvents(events, {
+    level: 'summary',
+    throughTurn: 4,
+    title: 'Turns 1 and 3',
+    locale: 'en',
+    selection: { turns: [1, 3] },
+  })
+  assertV4Tuples(built.tuples)
+  const json = JSON.stringify(built.tuples)
+  assert.ok(json.includes('TURN_ONE'))
+  assert.ok(json.includes('TURN_THREE'))
+  assert.ok(json.includes('GOAL_FROM_SKIPPED_T2'))
+  assert.ok(json.includes('turn3-model'))
+  assert.equal(json.includes('TURN_TWO_SKIPPED'), false)
+  assert.equal(json.includes('TURN_FOUR_EXCLUDED'), false)
+  assert.equal(json.includes('GOAL_AFTER_CUTPOINT'), false)
+  assert.deepEqual(
+    built.tuples.filter(([t]) => t === 'turn/start').map(([, d]) => d.turn),
+    [1, 2],
+  )
+})
+
+test('item overrides handle reasoning promotion, failing-tool drop, PTC run_code drop/keep, synthetic placeholders, and empty selection error', () => {
+  let seq = 0
+  const next = (e: Omit<RawSessionEvent, 'seq'>): RawSessionEvent => ({ ...e, seq: seq++ })
+  const ptcStart = {
+    rootCallId: 'c-ptc',
+    parentCallId: 'c-ptc',
+    subCallId: 'sub-ask',
+    name: 'ask_user_question',
+    arguments: { questions: [{ id: 'q1', prompt: 'Proceed?' }] },
+  }
+  const events: RawSessionEvent[] = [
+    next({ type: 'turn/start', data: { turn: 1 } }),
+    next({ type: 'step/start', data: { turn: 1, step: 1 } }),
+    next({ type: 'user/message', surfaceOp: 'append', data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER_PROMPT_1' }] } }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 1,
+        message: {
+          id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' },
+          content: [
+            { type: 'reasoning', text: 'DEEP_REASONING_BLOCK' },
+            { type: 'tool-call', id: 'c-read', name: 'read', arguments: JSON.stringify({ file_path: '/repo/a.ts' }) },
+            { type: 'tool-call', id: 'c-fail', name: 'bash', arguments: JSON.stringify({ command: 'exit 2' }) },
+            { type: 'tool-call', id: 'c-ptc', name: 'run_code', arguments: JSON.stringify({ code: 'ask()' }) },
+            { type: 'text', text: 'ASSISTANT_FINAL_1' },
+          ],
+        },
+      },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c-read', name: 'read', arguments: JSON.stringify({ file_path: '/repo/a.ts' }) } }),
+    next({ type: 'tool/result', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'r1', role: 'tool', source: { kind: 'tool', callId: 'c-read' }, toolCallId: 'c-read', isError: false, content: [{ type: 'text', text: 'ROUTINE_READ_BODY' }] } } }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c-fail', name: 'bash', arguments: JSON.stringify({ command: 'exit 2' }) } }),
+    next({ type: 'tool/result', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'r2', role: 'tool', source: { kind: 'tool', callId: 'c-fail' }, toolCallId: 'c-fail', isError: false, content: [{ type: 'text', text: 'FAIL_TOOL_BODY\n[exit code: 2]' }] } } }),
+    next({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'c-ptc', name: 'run_code', arguments: JSON.stringify({ code: 'ask()' }) } }),
+    next({ type: 'tool/ptc-dispatch-start', data: ptcStart }),
+    next({ type: 'tool/ptc-dispatch', data: { ...ptcStart, isError: false, content: [{ type: 'text', text: '{"answer":"yes"}' }] } }),
+    next({ type: 'tool/result', surfaceOp: 'append', data: { turn: 1, step: 1, message: { id: 'r3', role: 'tool', source: { kind: 'tool', callId: 'c-ptc' }, toolCallId: 'c-ptc', isError: false, content: [{ type: 'text', text: 'PTC_PARENT_RESULT' }] } } }),
+    next({ type: 'step/end', data: { turn: 1, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+  ]
+
+  // Outline: promote reasoning + routine read + keep run_code inline (no duplicate promoted ask_user_question).
+  const outlinePromoted = buildDistilledSessionEvents(events, {
+    level: 'outline',
+    throughTurn: 1,
+    title: 'Outline Promoted',
+    locale: 'en',
+    selection: { items: { 't1:think': 'keep', 't1:tool:1': 'keep', 't1:tool:3': 'keep' } },
+  })
+  assertV4Tuples(outlinePromoted.tuples)
+  const outlineJson = JSON.stringify(outlinePromoted.tuples)
+  assert.ok(outlineJson.includes('DEEP_REASONING_BLOCK'))
+  assert.ok(outlineJson.includes('ROUTINE_READ_BODY'))
+  assert.ok(outlineJson.includes('PTC_PARENT_RESULT'))
+  assert.equal(outlinePromoted.tuples.filter(([t, d]) => t === 'tool/call' && d.name === 'ask_user_question').length, 0)
+  assert.equal(outlinePromoted.tuples.filter(([t]) => t === 'tool/ptc-dispatch').length, 1)
+
+  // Summary: drop failing tool AND explicitly drop run_code (must suppress interactive PTC subcall promotion).
+  const summaryDropped = buildDistilledSessionEvents(events, {
+    level: 'summary',
+    throughTurn: 1,
+    title: 'Summary Dropped',
+    locale: 'en',
+    selection: { items: { 't1:tool:2': 'drop', 't1:tool:3': 'drop' } },
+  })
+  assertV4Tuples(summaryDropped.tuples)
+  const summaryJson = JSON.stringify(summaryDropped.tuples)
+  assert.equal(summaryJson.includes('FAIL_TOOL_BODY'), false)
+  assert.equal(summaryJson.includes('PTC_PARENT_RESULT'), false)
+  assert.equal(summaryJson.includes('ask_user_question'), false)
+
+  // Detailed: drop all inputs in kept turn -> emits synthetic omitted input note.
+  const noInput = buildDistilledSessionEvents(events, {
+    level: 'detailed',
+    throughTurn: 1,
+    title: 'No Input',
+    locale: 'zh',
+    selection: { items: { 't1:in:1': 'drop' } },
+  })
+  assertV4Tuples(noInput.tuples)
+  assert.ok(JSON.stringify(noInput.tuples).includes('已省略本轮输入'))
+  assert.equal(JSON.stringify(noInput.tuples).includes('USER_PROMPT_1'), false)
+
+  // Outline: keep only prompt (drop assistant and suppress PTC promotion) -> emits omitted reply note.
+  const noReply = buildDistilledSessionEvents(events, {
+    level: 'outline',
+    throughTurn: 1,
+    title: 'No Reply',
+    locale: 'en',
+    selection: { items: { 't1:out:1': 'drop', 't1:tool:3': 'drop' } },
+  })
+  assertV4Tuples(noReply.tuples)
+  assert.ok(JSON.stringify(noReply.tuples).includes('Omitted assistant reply'))
+  assert.equal(JSON.stringify(noReply.tuples).includes('ASSISTANT_FINAL_1'), false)
+
+  // Dropping every item across all turns throws DISTILL_EMPTY_SELECTION.
+  assert.throws(
+    () => buildDistilledSessionEvents(events, {
+      level: 'outline',
+      throughTurn: 1,
+      title: 'Empty',
+      locale: 'en',
+      selection: {
+        items: {
+          't1:in:1': 'drop',
+          't1:think': 'drop',
+          't1:tool:1': 'drop',
+          't1:tool:2': 'drop',
+          't1:tool:3': 'drop',
+          't1:out:1': 'drop',
+        },
+      },
+    }),
+    (error: unknown) => (error as { code?: string }).code === 'DISTILL_EMPTY_SELECTION',
+  )
+})

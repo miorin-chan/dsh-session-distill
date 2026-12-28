@@ -537,3 +537,101 @@ test('preview, preview-session, and create propagate historyMode across transcri
   assertValidSeedLog(created[0]!.id, buildSessionHeader(SessionId(created[0]!.id), created[0]!.meta), created[0]!.seed)
   disposePreviews()
 })
+
+test('preview-session and create validate manual selection payloads and return 400/409 on invalid or empty selections', async () => {
+  const twoTurnEvents = [
+    ...makeSourceEvents(),
+    { type: 'turn/start', seq: 8, data: { turn: 2 } },
+    { type: 'step/start', seq: 9, data: { turn: 2, step: 1 } },
+    {
+      type: 'user/message', seq: 10, surfaceOp: 'append',
+      data: { id: 'u2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Second question' }] },
+    },
+    {
+      type: 'assistant/message', seq: 11, surfaceOp: 'append',
+      data: { turn: 2, step: 1, message: { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'mock', model: 'm' }, content: [{ type: 'text', text: 'Second answer' }] } },
+    },
+    { type: 'step/end', seq: 12, data: { turn: 2, step: 1 } },
+    { type: 'turn/end', seq: 13, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+  const store = new Map([
+    ['session-ok', { header: { id: 'session-ok', cwd: '/repo', origin: 'user' }, events: twoTurnEvents }],
+  ])
+  const { deps, created, previews } = makeFakeDeps(store)
+  const { handlePreviewSession, handleCreate, disposePreviews } = createDistillHostHandlers(deps)
+
+  // Valid manual selection: keep only Turn 2 and drop its assistant reply (emits omitted reply note).
+  const okUpdate = await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      action: 'update',
+      sessionId: 'session-ok',
+      level: 'summary',
+      throughTurn: 2,
+      locale: 'en',
+      selection: { turns: [2], items: { 't2:out:1': 'drop' } },
+    }),
+  }))
+  assert.equal(okUpdate.status, 200)
+  const updated = await okUpdate.json() as { ok: true; previewSessionId: string }
+  const previewJson = JSON.stringify(previews.get(updated.previewSessionId)!.events)
+  assert.equal(previewJson.includes('First question'), false)
+  assert.ok(previewJson.includes('Second question'))
+  assert.ok(previewJson.includes('Omitted assistant reply'))
+
+  const okCreate = await handleCreate(new Request(`http://localhost${DISTILL_CREATE_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: 'session-ok',
+      level: 'summary',
+      throughTurn: 2,
+      locale: 'en',
+      title: 'Manual Selection',
+      selection: { turns: [2], items: { 't2:out:1': 'drop' } },
+      previewSessionId: updated.previewSessionId,
+    }),
+  }))
+  assert.equal(okCreate.status, 201)
+  assert.equal(created.length, 1)
+  assertValidSeedLog(created[0]!.id, buildSessionHeader(SessionId(created[0]!.id), created[0]!.meta), created[0]!.seed)
+  assert.equal(JSON.stringify(created[0]!.seed).includes('First question'), false)
+  assert.ok(JSON.stringify(created[0]!.seed).includes('Second question'))
+
+  // Rejected payloads: 400 validation errors and 409 empty selection errors.
+  const badCases: { body: Record<string, unknown>; status: number; error: string }[] = [
+    { body: { sessionId: 'session-ok', level: 'summary', throughTurn: 2, title: 'x', selection: { turns: [] } }, status: 400, error: 'no-selected-items' },
+    { body: { sessionId: 'session-ok', level: 'summary', throughTurn: 2, title: 'x', selection: { turns: [1, 1] } }, status: 400, error: 'invalid-selection' },
+    { body: { sessionId: 'session-ok', level: 'summary', throughTurn: 2, title: 'x', selection: { turns: [0] } }, status: 400, error: 'invalid-selection' },
+    { body: { sessionId: 'session-ok', level: 'summary', throughTurn: 2, title: 'x', selection: { items: { 'bad-id': 'keep' } } }, status: 400, error: 'invalid-selection' },
+    { body: { sessionId: 'session-ok', level: 'summary', throughTurn: 2, title: 'x', selection: { items: { 't1:in:1': 'fold' } } }, status: 400, error: 'invalid-selection' },
+    { body: { sessionId: 'session-ok', level: 'summary', throughTurn: 2, title: 'x', selection: { items: { ['__proto__']: 'keep' } } }, status: 400, error: 'invalid-selection' },
+    { body: { sessionId: 'session-ok', level: 'summary', throughTurn: 2, title: 'x', selection: { turns: [99] } }, status: 409, error: 'no-selected-items' },
+    { body: { sessionId: 'session-ok', level: 'summary', throughTurn: 1, title: 'x', selection: { items: { 't1:in:1': 'drop', 't1:out:1': 'drop' } } }, status: 409, error: 'no-selected-items' },
+  ]
+  for (const bad of badCases) {
+    const res = await handleCreate(new Request(`http://localhost${DISTILL_CREATE_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(bad.body),
+    }))
+    assert.equal(res.status, bad.status, JSON.stringify(bad.body))
+    assert.equal(((await res.json()) as { error: string }).error, bad.error)
+  }
+  const badUpdate = await handlePreviewSession(new Request(`http://localhost${DISTILL_PREVIEW_SESSION_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      action: 'update',
+      sessionId: 'session-ok',
+      level: 'summary',
+      throughTurn: 2,
+      selection: { turns: [99] },
+    }),
+  }))
+  assert.equal(badUpdate.status, 409)
+  assert.equal(((await badUpdate.json()) as { error: string }).error, 'no-selected-items')
+  assert.equal(created.length, 1, 'rejected create requests must not persist additional sessions')
+  disposePreviews()
+})

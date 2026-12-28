@@ -932,3 +932,170 @@ test('ready stage uses native Tag, top autoFocus Menu, Toast errors, unified Sta
   await TestRenderer.act(async () => { harness.dispatchWindowKey('Escape') })
   assert.equal(renderer.root.find(node => node.props?.['data-distill-stage'] === '').props['data-distill-closing'], '')
 })
+
+test('outline panel toggles from dock, dispatches canonical selection updates, blocks empty selection, and resets cleanly', async t => {
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  const updateBodies: Record<string, unknown>[] = []
+  const createBodies: Record<string, unknown>[] = []
+  const previewData = {
+    sourceTitle: 'Multi-turn chat',
+    totalTurns: 2,
+    defaultThroughTurn: 2,
+    hasCompaction: false,
+    historyMode: 'transcript',
+    previewLevel: 'summary',
+    previewThroughTurn: 2,
+    turns: [
+      {
+        turn: 1,
+        promptExcerpt: 'Turn 1 prompt',
+        endedReason: 'completed',
+        hasFinalReply: true,
+        toolCount: 1,
+        problemToolCount: 0,
+        hasPlan: false,
+        sourceTokens: 1000,
+        tiers: {
+          outline: { tokens: 100, keptTools: 0, foldedTools: 0, droppedTools: 1, keptProblems: 0 },
+          summary: { tokens: 140, keptTools: 0, foldedTools: 1, droppedTools: 0, keptProblems: 0 },
+          detailed: { tokens: 500, keptTools: 1, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+        },
+        items: [
+          { id: 't1:in:1', kind: 'input', badge: 'user', label: 'Turn 1 prompt', tokens: 50, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' } },
+          { id: 't1:tool:1', kind: 'tool', toolName: 'read', tone: 'routine', label: 'read a.ts', tokens: 360, defaults: { outline: 'drop', summary: 'fold', detailed: 'keep' } },
+          { id: 't1:out:1', kind: 'assistant', closing: true, label: 'Turn 1 reply', tokens: 50, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' } },
+        ],
+      },
+      {
+        turn: 2,
+        promptExcerpt: 'Turn 2 prompt',
+        endedReason: 'completed',
+        hasFinalReply: true,
+        toolCount: 0,
+        problemToolCount: 0,
+        hasPlan: false,
+        sourceTokens: 400,
+        tiers: {
+          outline: { tokens: 100, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+          summary: { tokens: 100, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+          detailed: { tokens: 100, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+        },
+        items: [
+          { id: 't2:in:1', kind: 'input', badge: 'user', label: 'Turn 2 prompt', tokens: 40, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' } },
+          { id: 't2:out:1', kind: 'assistant', closing: true, label: 'Turn 2 reply', tokens: 60, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' } },
+        ],
+      },
+    ],
+  }
+
+  let previewSeq = 0
+  const harness = await mountClientHarness({
+    fetch: async (url, init) => {
+      if (url.startsWith('/api/dsh-session-distill/preview?')) {
+        return { ok: true, json: async () => previewData }
+      }
+      if (url === '/api/dsh-session-distill/preview-session') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        if (body.action === 'update') {
+          updateBodies.push(body)
+          previewSeq += 1
+          return { ok: true, json: async () => ({ ok: true, previewSessionId: formatDistillPreviewSessionId(previewSeq) }) }
+        }
+        return { ok: true, json: async () => ({ ok: true }) }
+      }
+      if (url === '/api/dsh-session-distill/create') {
+        createBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        return { ok: true, json: async () => ({ ok: true, sessionId: 'session-new' }) }
+      }
+      return { ok: false, json: async () => ({}) }
+    },
+  })
+
+  const translate = (key: string) => key
+  let renderer!: ReturnType<typeof TestRenderer.create>
+  await TestRenderer.act(async () => {
+    renderer = TestRenderer.create(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(harness.ActionButton, { sessionId: 'session-source', messageId: 'msg-1', t: translate }),
+        React.createElement(harness.OverlayHost, {
+          t: translate,
+          SessionProvider: ({ children }: { children: React.ReactNode }) => React.createElement(React.Fragment, null, children),
+          renderSlot: () => null,
+        }),
+      ),
+    )
+  })
+  t.after(async () => {
+    await TestRenderer.act(async () => { renderer.unmount() })
+    harness.dispose()
+  })
+
+  const trigger = renderer.root.find(node => node.props?.['data-session-distill-trigger'] === '')
+  await TestRenderer.act(async () => {
+    ;(trigger.props.onClick as (event: { currentTarget: { getBoundingClientRect: () => DOMRectInit } }) => void)({
+      currentTarget: { getBoundingClientRect: () => ({ left: 486, top: 346, width: 28, height: 28 }) },
+    })
+  })
+
+  // Stage opens full-width by default with outline collapsed and toggle lacking aria-haspopup.
+  assert.equal(renderer.root.findAll(node => node.props?.['data-distill-outline'] === '').length, 0)
+  const toggleBtn = renderer.root.find(node => node.props?.['data-distill-items-toggle'] === '')
+  assert.equal(toggleBtn.props['aria-haspopup'], undefined)
+  assert.equal(toggleBtn.props['aria-expanded'], false)
+
+  // Opening the outline displays both turns; unchecking Turn 1 requests selection.turns = [2].
+  await TestRenderer.act(async () => {
+    ;(toggleBtn.props.onClick as () => void)()
+  })
+  assert.equal(renderer.root.findAll(node => node.props?.['data-distill-outline'] === '').length, 1)
+
+  const turn1Check = renderer.root
+    .find(node => node.props?.['data-distill-turn'] === 1)
+    .props.children as unknown
+  assert.ok(turn1Check)
+  const allChecks = renderer.root.findAll(node => node.type === harness.Checkbox && node.props.label === 'turnShort')
+  assert.equal(allChecks.length, 2)
+  await TestRenderer.act(async () => {
+    ;(allChecks[0]!.props.onChange as (next: boolean) => void)(false)
+  })
+  assert.ok(updateBodies.length >= 1)
+  assert.deepEqual(updateBodies.at(-1)!.selection, { turns: [2] })
+
+  // Checking a single folded tool inside excluded Turn 1 re-includes Turn 1 with only that tool kept.
+  const toolCheck = renderer.root.find(node => node.type === harness.Checkbox && node.props.label === 'read a.ts')
+  await TestRenderer.act(async () => {
+    ;(toolCheck.props.onChange as (next: boolean) => void)(true)
+  })
+  assert.deepEqual(updateBodies.at(-1)!.selection, {
+    items: {
+      't1:in:1': 'drop',
+      't1:tool:1': 'keep',
+      't1:out:1': 'drop',
+    },
+  })
+
+  // Clearing all turns disables confirm and shows empty selection notice without posting an invalid update.
+  const updatesBeforeClear = updateBodies.length
+  const clearBtn = renderer.root.find(node => node.props?.['data-distill-clear-all'] === '')
+  await TestRenderer.act(async () => {
+    ;(clearBtn.props.onClick as () => void)()
+  })
+  assert.equal(updateBodies.length, updatesBeforeClear)
+  assert.equal(renderer.root.findAll(node => node.props?.['data-distill-empty-selection'] === '').length, 1)
+  assert.equal(renderer.root.find(node => node.props?.['data-distill-confirm'] === '').props.disabled, true)
+
+  // Resetting restores defaults and omits selection on create.
+  const resetBtn = renderer.root.find(node => node.props?.['data-distill-reset-selection'] === '')
+  await TestRenderer.act(async () => {
+    ;(resetBtn.props.onClick as () => void)()
+  })
+  assert.equal(renderer.root.find(node => node.props?.['data-distill-confirm'] === '').props.disabled, false)
+  const confirmBtn = renderer.root.find(node => node.props?.['data-distill-confirm'] === '')
+  await TestRenderer.act(async () => {
+    ;(confirmBtn.props.onClick as () => void)()
+  })
+  assert.equal(createBodies.length, 1)
+  assert.equal(createBodies[0]!.selection, undefined)
+})

@@ -350,8 +350,9 @@ function buildRequiredDistilled(
   if (source.cwd === '') return { ok: false, response: jsonResponse({ error: 'missing-cwd' }, 409) }
   try {
     return { ok: true, built: buildDistilledSessionEvents(source.events, options) }
-  } catch {
-    return { ok: false, response: jsonResponse({ error: 'no-completed-turns' }, 409) }
+  } catch (error) {
+    const code = errorCodeOf(error) === 'DISTILL_EMPTY_SELECTION' ? 'no-selected-items' : 'no-completed-turns'
+    return { ok: false, response: jsonResponse({ error: code }, 409) }
   }
 }
 
@@ -443,6 +444,7 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
         title: input.title ?? input.sessionId,
         ...(input.locale === undefined ? {} : { locale: input.locale }),
         ...(input.historyMode === undefined ? {} : { historyMode: input.historyMode }),
+        ...(input.selection === undefined ? {} : { selection: input.selection }),
       })
       if (!distilled.ok) return distilled.response
       const previewSessionId = pool.mount({
@@ -470,6 +472,7 @@ export function createDistillHostHandlers(deps: DistillHostDeps) {
         title: input.title,
         ...(input.locale === undefined ? {} : { locale: input.locale }),
         ...(input.historyMode === undefined ? {} : { historyMode: input.historyMode }),
+        ...(input.selection === undefined ? {} : { selection: input.selection }),
       })
       if (!distilled.ok) return distilled.response
       const workspace = findWorkspace(deps.workspaceRegistry, input.sessionId, source.cwd, input.workspaceId)
