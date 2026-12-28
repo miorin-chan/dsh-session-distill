@@ -17,6 +17,7 @@ export const distillGuard = createReadonlyConversationGuard({
   selfPlugin: '@miorin/dsh-session-distill',
   allowBranch: false,
   composer: 'hidden',
+  extraReadingControls: ['[data-distill-toggle]'],
 })
 
 /** Open native popups/dialogs inside or above the stage that own Escape before the stage does. */

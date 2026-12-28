@@ -19,10 +19,10 @@ V4-valid new session in the same workspace — deterministically, with zero LLM 
   Auto-regenerated environment snapshots and catalogs are stripped across all tiers
   while kept messages preserve their original `source`, chronological step order, multimodal blocks,
   and `image/offload` markers.
-- **Live controls without flicker**: switch tiers, adjust the turn cutpoint,
-  optionally open the collapsible left outline panel (**Select items**) to skip arbitrary turns
-  or toggle individual inputs, reasoning, tools, and replies, edit the new chat title inline in the header,
-  and compare live token estimates inside a native bottom control card outside the previewed transcript.
+- **Live controls without flicker**: switch tiers, adjust the turn cutpoint, hover any rendered message,
+  reasoning block, or tool row to keep or omit individual turns and items inline
+  (with **Show omitted** dimming excluded rows in place without losing scroll position), edit the new chat title inline
+  in the header, and compare live token estimates inside a native bottom control card outside the previewed transcript.
 - **Source preserved**: the original session is never mutated; the distilled session carries forward `cwd`,
   `agentPreset`, `model/selection`, `workspace-root/change`, `plan/mode`, permission state,
   and the `goal/change` chain in the same workspace.

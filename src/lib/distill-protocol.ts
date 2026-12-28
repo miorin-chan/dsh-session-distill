@@ -36,37 +36,18 @@ export const DISTILL_ITEM_DISPOSITIONS = ['keep', 'fold', 'drop'] as const
 export type DistillItemDisposition = (typeof DISTILL_ITEM_DISPOSITIONS)[number]
 export type DistillOverrideDisposition = 'keep' | 'drop'
 
-export type DistillInputBadge =
-  | 'user'
-  | 'reply'
-  | 'approval'
-  | 'reference'
-  | 'relay'
-  | 'compaction'
-  | 'instructions'
-  | 'notice'
-  | 'context'
-
 export const DISTILL_ITEM_ID_RE = /^t[1-9]\d*:(?:in:[1-9]\d*|think|tool:[1-9]\d*|out:[1-9]\d*)$/
 const MAX_SELECTED_TURNS = 4096
 const MAX_ITEM_OVERRIDES = 16384
 
-interface DistillItemBase {
+export interface DistillItemMeta {
   readonly id: string
-  readonly label: string
   readonly tokens: number
   readonly defaults: Readonly<Record<DistillLevel, DistillItemDisposition>>
+  readonly problem?: true
+  /** Emitted `callId` (for `t<T>:tool:<K>`) or source `assistant.id` (for `t<T>:out:<K>`). */
+  readonly ref?: string
 }
-
-export type DistillItemPreview =
-  | (DistillItemBase & { readonly kind: 'input'; readonly badge: DistillInputBadge })
-  | (DistillItemBase & { readonly kind: 'reasoning' })
-  | (DistillItemBase & {
-    readonly kind: 'tool'
-    readonly toolName: string
-    readonly tone: 'routine' | 'problem' | 'interactive'
-  })
-  | (DistillItemBase & { readonly kind: 'assistant'; readonly closing: boolean })
 
 export interface DistillSelection {
   readonly turns?: readonly number[]
@@ -91,7 +72,7 @@ export interface DistillTurnPreview {
   readonly hasPlan: boolean
   readonly sourceTokens: number
   readonly tiers: Readonly<Record<DistillLevel, DistillTierPreview>>
-  readonly items?: readonly DistillItemPreview[]
+  readonly items?: readonly DistillItemMeta[]
 }
 
 export interface DistillPreviewResponse {
@@ -302,7 +283,7 @@ export function turnOfItemId(id: string): number | undefined {
 
 /** Resolve an item's effective disposition given the active tier and optional manual override. */
 export function effectiveItemDisposition(
-  item: DistillItemPreview,
+  item: DistillItemMeta,
   level: DistillLevel,
   overrides: Readonly<Record<string, DistillOverrideDisposition>> | undefined,
 ): DistillItemDisposition {

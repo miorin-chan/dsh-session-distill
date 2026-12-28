@@ -31,6 +31,7 @@ interface HarnessOptions {
   userWidth?: string
   hasForegroundModal?: boolean
   behindModal?: boolean
+  services?: Record<string, unknown>
   fetch?: (url: string, init?: RequestInit) => Promise<Partial<Response>>
 }
 
@@ -173,7 +174,10 @@ async function mountClientHarness(options: HarnessOptions = {}) {
     },
   })
 
-  const ctx = createTestContext({ activeLocale: 'en' })
+  const ctx = createTestContext({
+    activeLocale: 'en',
+    ...(options.services === undefined ? {} : { services: options.services }),
+  })
   bundle.plugin.apply(ctx)
 
   return {
@@ -540,6 +544,7 @@ test('read-only guard respects host HOC re-entry for TurnNavigator and reading c
   const copyBtn = makeNode(hostReentry, ['button', '[data-clock] > button:first-of-type', readingControls])
   const questionCopyBtn = makeNode(hostReentry, ['button', '[data-question-reply] button', readingControls])
   const planCardBtn = makeNode(hostReentry, ['button', 'button[data-plan-card]', readingControls])
+  const inlineToggleBtn = makeNode(hostReentry, ['button', '[data-distill-toggle]', readingControls])
   const forkBtn = makeNode(hostReentry, ['button'])
   const caesuraOwnBtn = makeNode(caesuraWrap, ['button', readingControls])
   const archiveSafePluginBtn = makeNode(caesuraWrap, ['button', '[data-archive-safe]', readingControls])
@@ -549,6 +554,7 @@ test('read-only guard respects host HOC re-entry for TurnNavigator and reading c
   assert.equal(allowed(copyBtn as unknown as Element, root as unknown as Element), true, 'native Copy button inside host re-entry must be clickable')
   assert.equal(allowed(questionCopyBtn as unknown as Element, root as unknown as Element), true, 'QuestionReplyBubble copy must be clickable')
   assert.equal(allowed(planCardBtn as unknown as Element, root as unknown as Element), true, 'PlanCard must be clickable')
+  assert.equal(allowed(inlineToggleBtn as unknown as Element, root as unknown as Element), true, 'inline distill toggle must be clickable')
   assert.equal(allowed(forkBtn as unknown as Element, root as unknown as Element), false, 'Fork button must stay blocked')
   assert.equal(allowed(caesuraOwnBtn as unknown as Element, root as unknown as Element), false, 'third-party button outside host re-entry must stay blocked')
   assert.equal(allowed(archiveSafePluginBtn as unknown as Element, root as unknown as Element), false, 'data-archive-safe must not bypass distill preview guard')
@@ -933,10 +939,26 @@ test('ready stage uses native Tag, top autoFocus Menu, Toast errors, unified Sta
   assert.equal(renderer.root.find(node => node.props?.['data-distill-stage'] === '').props['data-distill-closing'], '')
 })
 
-test('outline panel toggles from dock, dispatches canonical selection updates, blocks empty selection, and resets cleanly', async t => {
+test('inline ChatView selection mounts candidate once in show-omitted mode, maps nodes cleanly, and forwards canonical selection', async t => {
   ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
   const updateBodies: Record<string, unknown>[] = []
   const createBodies: Record<string, unknown>[] = []
+  interface CapturedBindings {
+    readonly showOmitted: boolean
+    readonly previewTurns: readonly number[]
+    readonly isTurnIncluded: (sourceTurn: number) => boolean
+    readonly itemDisposition: (sourceTurn: number, itemId: string) => string | undefined
+    readonly resolveNodeItemId: (
+      sourceTurn: number,
+      flowKind: string,
+      groupPart: string | undefined,
+      node: { readonly id?: string; readonly data?: unknown } | undefined,
+    ) => { readonly itemId?: string; readonly inlineThinkId?: string }
+    readonly onToggleTurn: (sourceTurn: number) => void
+    readonly onToggleItem: (sourceTurn: number, itemId: string) => void
+  }
+  let captured: CapturedBindings | undefined
+
   const previewData = {
     sourceTitle: 'Multi-turn chat',
     totalTurns: 2,
@@ -945,6 +967,7 @@ test('outline panel toggles from dock, dispatches canonical selection updates, b
     historyMode: 'transcript',
     previewLevel: 'summary',
     previewThroughTurn: 2,
+    previewSessionId: formatDistillPreviewSessionId(1),
     turns: [
       {
         turn: 1,
@@ -961,9 +984,10 @@ test('outline panel toggles from dock, dispatches canonical selection updates, b
           detailed: { tokens: 500, keptTools: 1, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
         },
         items: [
-          { id: 't1:in:1', kind: 'input', badge: 'user', label: 'Turn 1 prompt', tokens: 50, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' } },
-          { id: 't1:tool:1', kind: 'tool', toolName: 'read', tone: 'routine', label: 'read a.ts', tokens: 360, defaults: { outline: 'drop', summary: 'fold', detailed: 'keep' } },
-          { id: 't1:out:1', kind: 'assistant', closing: true, label: 'Turn 1 reply', tokens: 50, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' } },
+          { id: 't1:in:1', tokens: 50, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' } },
+          { id: 't1:think', tokens: 40, defaults: { outline: 'drop', summary: 'drop', detailed: 'keep' } },
+          { id: 't1:tool:1', tokens: 360, defaults: { outline: 'drop', summary: 'fold', detailed: 'keep' }, ref: 'c-read' },
+          { id: 't1:out:1', tokens: 50, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' }, ref: 'a1-final' },
         ],
       },
       {
@@ -981,15 +1005,28 @@ test('outline panel toggles from dock, dispatches canonical selection updates, b
           detailed: { tokens: 100, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
         },
         items: [
-          { id: 't2:in:1', kind: 'input', badge: 'user', label: 'Turn 2 prompt', tokens: 40, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' } },
-          { id: 't2:out:1', kind: 'assistant', closing: true, label: 'Turn 2 reply', tokens: 60, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' } },
+          { id: 't2:in:1', tokens: 40, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' } },
+          { id: 't2:out:1', tokens: 60, defaults: { outline: 'keep', summary: 'keep', detailed: 'keep' }, ref: 'a2-final' },
         ],
       },
     ],
   }
 
-  let previewSeq = 0
+  let previewSeq = 1
+  const fakeSessions = {
+    list: {
+      getSnapshot: () => ({ byId: { [formatDistillPreviewSessionId(1)]: { retainedBy: {} } } }),
+      subscribe: () => () => {},
+    },
+    refresh: async () => {},
+    retain: () => ({
+      ready: Promise.resolve({ session: { getSnapshot: () => ({ openState: 'open' }) } }),
+      release: () => {},
+    }),
+  }
+
   const harness = await mountClientHarness({
+    services: { sessions: fakeSessions },
     fetch: async (url, init) => {
       if (url.startsWith('/api/dsh-session-distill/preview?')) {
         return { ok: true, json: async () => previewData }
@@ -1012,6 +1049,7 @@ test('outline panel toggles from dock, dispatches canonical selection updates, b
   })
 
   const translate = (key: string) => key
+
   let renderer!: ReturnType<typeof TestRenderer.create>
   await TestRenderer.act(async () => {
     renderer = TestRenderer.create(
@@ -1022,7 +1060,10 @@ test('outline panel toggles from dock, dispatches canonical selection updates, b
         React.createElement(harness.OverlayHost, {
           t: translate,
           SessionProvider: ({ children }: { children: React.ReactNode }) => React.createElement(React.Fragment, null, children),
-          renderSlot: () => null,
+          renderSlot: (_name: string, owner: { bindings?: CapturedBindings }) => {
+            captured = owner.bindings
+            return React.createElement('div', { 'data-mock-chat': '' })
+          },
         }),
       ),
     )
@@ -1039,63 +1080,71 @@ test('outline panel toggles from dock, dispatches canonical selection updates, b
     })
   })
 
-  // Stage opens full-width by default with outline collapsed and toggle lacking aria-haspopup.
-  assert.equal(renderer.root.findAll(node => node.props?.['data-distill-outline'] === '').length, 0)
-  const toggleBtn = renderer.root.find(node => node.props?.['data-distill-items-toggle'] === '')
-  assert.equal(toggleBtn.props['aria-haspopup'], undefined)
-  assert.equal(toggleBtn.props['aria-expanded'], false)
+  assert.equal(updateBodies.length, 0, 'initial preview opens without extra update request')
+  assert.ok(captured)
+  assert.equal(captured.showOmitted, false)
+  // Verify node-to-item mapping across user, tool-call, split reasoning, unsplit reasoning+response, and synthetic notes.
+  assert.deepEqual(captured.resolveNodeItemId(1, 'user', undefined, { id: 't1:in:1' }), { itemId: 't1:in:1' })
+  assert.deepEqual(captured.resolveNodeItemId(1, 'user', undefined, { id: 'synthetic-uuid' }), {})
+  assert.deepEqual(captured.resolveNodeItemId(1, 'tool-call', undefined, { data: { root: { callId: 'c-read' } } }), { itemId: 't1:tool:1' })
+  assert.deepEqual(captured.resolveNodeItemId(1, 'assistant-step', 'reasoning', { data: { blocks: [{ kind: 'reasoning', text: 'x' }] } }), { itemId: 't1:think' })
+  assert.deepEqual(
+    captured.resolveNodeItemId(1, 'assistant-step', undefined, {
+      data: { blocks: [{ kind: 'reasoning', text: 'x' }, { kind: 'text', text: 'hi' }], finalNode: { messageId: 'a1-final' } },
+    }),
+    { itemId: 't1:out:1', inlineThinkId: 't1:think' },
+  )
 
-  // Opening the outline displays both turns; unchecking Turn 1 requests selection.turns = [2].
+  // Show omitted button has no aria-haspopup and mounts the candidate session ONCE.
+  const showOmittedBtn = renderer.root.find(node => node.props?.['data-distill-show-omitted'] === '')
+  assert.equal(showOmittedBtn.props['aria-haspopup'], undefined)
+  assert.equal(showOmittedBtn.props['aria-pressed'], false)
   await TestRenderer.act(async () => {
-    ;(toggleBtn.props.onClick as () => void)()
+    ;(showOmittedBtn.props.onClick as () => void)()
   })
-  assert.equal(renderer.root.findAll(node => node.props?.['data-distill-outline'] === '').length, 1)
+  assert.equal(updateBodies.length, 1)
+  assert.equal(updateBodies[0]!.level, 'detailed')
+  assert.equal(updateBodies[0]!.throughTurn, 2)
+  assert.equal(captured.showOmitted, true)
 
-  const turn1Check = renderer.root
-    .find(node => node.props?.['data-distill-turn'] === 1)
-    .props.children as unknown
-  assert.ok(turn1Check)
-  const allChecks = renderer.root.findAll(node => node.type === harness.Checkbox && node.props.label === 'turnShort')
-  assert.equal(allChecks.length, 2)
+  // Toggling Turn 1 off and checking t1:tool:1 inside excluded Turn 1 causes ZERO extra /preview-session requests.
   await TestRenderer.act(async () => {
-    ;(allChecks[0]!.props.onChange as (next: boolean) => void)(false)
+    captured!.onToggleTurn(1)
   })
-  assert.ok(updateBodies.length >= 1)
-  assert.deepEqual(updateBodies.at(-1)!.selection, { turns: [2] })
+  assert.equal(captured.isTurnIncluded(1), false)
+  assert.equal(updateBodies.length, 1)
 
-  // Checking a single folded tool inside excluded Turn 1 re-includes Turn 1 with only that tool kept.
-  const toolCheck = renderer.root.find(node => node.type === harness.Checkbox && node.props.label === 'read a.ts')
   await TestRenderer.act(async () => {
-    ;(toolCheck.props.onChange as (next: boolean) => void)(true)
+    captured!.onToggleItem(1, 't1:tool:1')
   })
-  assert.deepEqual(updateBodies.at(-1)!.selection, {
+  assert.equal(captured.isTurnIncluded(1), true)
+  assert.equal(captured.itemDisposition(1, 't1:tool:1'), 'keep')
+  assert.equal(captured.itemDisposition(1, 't1:in:1'), 'drop')
+  assert.equal(updateBodies.length, 1)
+
+  // Reset restores defaults cleanly before creating, then re-apply selection for confirm.
+  const resetBtn = renderer.root.find(node => node.props?.['data-distill-reset'] === '')
+  await TestRenderer.act(async () => {
+    ;(resetBtn.props.onClick as () => void)()
+  })
+  assert.equal(captured.itemDisposition(1, 't1:in:1'), 'keep')
+  assert.equal(captured.itemDisposition(1, 't1:tool:1'), 'fold')
+  assert.equal(renderer.root.findAll(node => node.props?.['data-distill-reset'] === '').length, 0)
+
+  await TestRenderer.act(async () => { captured!.onToggleTurn(1) })
+  await TestRenderer.act(async () => { captured!.onToggleItem(1, 't1:tool:1') })
+
+  // Confirm forwards exact canonical selection while still in show-omitted mode.
+  const confirmBtn = renderer.root.find(node => node.props?.['data-distill-confirm'] === '')
+  await TestRenderer.act(async () => {
+    ;(confirmBtn.props.onClick as () => void)()
+  })
+  assert.equal(createBodies.length, 1)
+  assert.deepEqual(createBodies[0]!.selection, {
     items: {
       't1:in:1': 'drop',
       't1:tool:1': 'keep',
       't1:out:1': 'drop',
     },
   })
-
-  // Clearing all turns disables confirm and shows empty selection notice without posting an invalid update.
-  const updatesBeforeClear = updateBodies.length
-  const clearBtn = renderer.root.find(node => node.props?.['data-distill-clear-all'] === '')
-  await TestRenderer.act(async () => {
-    ;(clearBtn.props.onClick as () => void)()
-  })
-  assert.equal(updateBodies.length, updatesBeforeClear)
-  assert.equal(renderer.root.findAll(node => node.props?.['data-distill-empty-selection'] === '').length, 1)
-  assert.equal(renderer.root.find(node => node.props?.['data-distill-confirm'] === '').props.disabled, true)
-
-  // Resetting restores defaults and omits selection on create.
-  const resetBtn = renderer.root.find(node => node.props?.['data-distill-reset-selection'] === '')
-  await TestRenderer.act(async () => {
-    ;(resetBtn.props.onClick as () => void)()
-  })
-  assert.equal(renderer.root.find(node => node.props?.['data-distill-confirm'] === '').props.disabled, false)
-  const confirmBtn = renderer.root.find(node => node.props?.['data-distill-confirm'] === '')
-  await TestRenderer.act(async () => {
-    ;(confirmBtn.props.onClick as () => void)()
-  })
-  assert.equal(createBodies.length, 1)
-  assert.equal(createBodies[0]!.selection, undefined)
 })

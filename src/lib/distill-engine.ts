@@ -12,18 +12,16 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import {
-  DISTILL_LEVELS,
-  type DistillHistoryMode,
-  type DistillInputBadge,
-  type DistillItemDisposition,
-  type DistillItemPreview,
-  type DistillLevel,
-  type DistillOverrideDisposition,
-  type DistillPreviewResponse,
-  type DistillSelection,
-  type DistillTierPreview,
-  type DistillTurnPreview,
+import type {
+  DistillHistoryMode,
+  DistillItemDisposition,
+  DistillItemMeta,
+  DistillLevel,
+  DistillOverrideDisposition,
+  DistillPreviewResponse,
+  DistillSelection,
+  DistillTierPreview,
+  DistillTurnPreview,
 } from './distill-protocol.js'
 
 export const REASONING_MAX_CHARS = 1_200
@@ -171,10 +169,11 @@ interface SettledTurn {
   readonly stateSnapshot: SessionStateSnapshot
   readonly sourceTokens: number
   readonly thinkItemId?: string
-  readonly items: readonly DistillItemPreview[]
+  readonly items: readonly DistillItemMeta[]
 }
 
 interface PlannedTool {
+  readonly itemId?: string
   readonly callId: string
   readonly name: string
   readonly arguments: string
@@ -193,6 +192,7 @@ type LeadingItem =
 interface PlannedStep {
   readonly leading: readonly LeadingItem[]
   readonly assistant?: {
+    readonly itemId?: string
     readonly blocks: readonly Record<string, unknown>[]
     readonly source: Record<string, unknown>
     readonly sourceMessageIds: readonly string[]
@@ -724,36 +724,6 @@ function segmentTurnEntries(
     : [current]
 }
 
-function inputBadgeOf(source: Record<string, unknown>, inputClass: InputClass): DistillInputBadge {
-  const kind = typeof source.kind === 'string' ? source.kind : ''
-  const form = typeof source.form === 'string' ? source.form : ''
-  if (kind === 'user') return 'user'
-  if (kind === 'user-question-reply') return 'reply'
-  if (kind === 'user-approval') return 'approval'
-  if (kind === 'session-reference' || form === 'recall') return 'reference'
-  if (form === 'relay' || kind === 'agent-message' || (kind === 'subagent-settled' && form !== 'notice')) return 'relay'
-  if (kind === 'compact-checkpoint') return 'compaction'
-  if (inputClass === 'instructions') return 'instructions'
-  if (inputClass === 'notice') return 'notice'
-  return 'context'
-}
-
-function inputItemLabelOf(input: ExtractedInputMessage): string {
-  if (input.source.kind === 'skill-invocation') {
-    const skillName = nonEmptyString(input.source.name)
-      ? input.source.name
-      : nonEmptyString(input.source.skill)
-        ? input.source.skill
-        : undefined
-    if (skillName !== undefined) {
-      const prefix = skillName.startsWith('/') ? skillName : `/${skillName}`
-      if (input.text === '') return singleLineExcerpt(prefix, 80)
-      return singleLineExcerpt(input.text.startsWith(prefix) ? input.text : `${prefix} · ${input.text}`, 80)
-    }
-  }
-  return input.text !== '' ? singleLineExcerpt(input.text, 80) : '(attachment)'
-}
-
 function assistantToolKeptForDefault(tool: ExtractedTool, level: DistillLevel): boolean {
   if (tool.interactive || (level === 'summary' && tool.problem)) return true
   return (tool.ptcDispatches ?? []).some(sub => sub.interactive)
@@ -762,7 +732,7 @@ function assistantToolKeptForDefault(tool: ExtractedTool, level: DistillLevel): 
 function buildTurnCatalog(
   turnNum: number,
   entries: readonly TurnEntry[],
-): { readonly thinkItemId?: string; readonly items: readonly DistillItemPreview[] } {
+): { readonly thinkItemId?: string; readonly items: readonly DistillItemMeta[] } {
   const firstNonEphemeralIdx = entries.findIndex(
     entry => entry.kind === 'input' && entry.input.inputClass !== 'ephemeral-env',
   )
@@ -784,7 +754,6 @@ function buildTurnCatalog(
   })
 
   const keptAssistants = new Map<DistillLevel, Set<ExtractedAssistant>>()
-  const summaryClosing = new Set<ExtractedAssistant>()
   for (const level of ['outline', 'summary'] as const) {
     const keptInputs = new Set<number>()
     for (const [index, defaults] of inputDefaultsByIdx) {
@@ -795,9 +764,7 @@ function buildTurnCatalog(
       let lastEmittedIdx = -1
       for (let i = 0; i < segment.assistants.length; i += 1) {
         const assistant = segment.assistants[i]!
-        if (assistant.texts.length === 0 && assistant.mediaBlocks.length > 0) {
-          keptSet.add(assistant)
-        }
+        if (assistant.texts.length === 0 && assistant.mediaBlocks.length > 0) keptSet.add(assistant)
         if (assistant.tools.some(tool => assistantToolKeptForDefault(tool, level))) {
           keptSet.add(assistant)
           lastEmittedIdx = i
@@ -805,10 +772,7 @@ function buildTurnCatalog(
       }
       const tailSet = trailingAssistantSet(segment.assistants.slice(lastEmittedIdx + 1))
       for (const assistant of segment.assistants.slice(lastEmittedIdx + 1)) {
-        if (tailSet.has(assistant) || (assistant.texts.length === 0 && assistant.mediaBlocks.length > 0)) {
-          keptSet.add(assistant)
-          if (level === 'summary' && tailSet.has(assistant)) summaryClosing.add(assistant)
-        }
+        if (tailSet.has(assistant) || (assistant.texts.length === 0 && assistant.mediaBlocks.length > 0)) keptSet.add(assistant)
       }
     }
     keptAssistants.set(level, keptSet)
@@ -819,23 +783,15 @@ function buildTurnCatalog(
   let outOrd = 0
   let remainingThinkChars = REASONING_MAX_CHARS
   let thinkTokens = 0
-  let firstThinkText: string | undefined
   let thinkPlaceholderIndex: number | undefined
-  const items: DistillItemPreview[] = []
+  const items: DistillItemMeta[] = []
 
   for (const entry of entries) {
     if (entry.kind === 'input') {
       if (entry.input.inputClass === 'ephemeral-env') continue
-      const itemId = `t${turnNum}:in:${++inOrd}`
-      entry.input.itemId = itemId
-      items.push({
-        id: itemId,
-        kind: 'input',
-        badge: inputBadgeOf(entry.input.source, entry.input.inputClass),
-        label: inputItemLabelOf(entry.input),
-        tokens: estimateBlocksTokens(entry.input.content),
-        defaults: entry.input.defaults!,
-      })
+      const id = `t${turnNum}:in:${++inOrd}`
+      entry.input.itemId = id
+      items.push({ id, tokens: estimateBlocksTokens(entry.input.content), defaults: entry.input.defaults! })
       continue
     }
     if (entry.kind !== 'assistant') continue
@@ -848,8 +804,8 @@ function buildTurnCatalog(
     const emitAssistantItem = (): void => {
       if (!hasContent || emittedAssistantItem) return
       emittedAssistantItem = true
-      const itemId = `t${turnNum}:out:${++outOrd}`
-      assistant.itemId = itemId
+      const id = `t${turnNum}:out:${++outOrd}`
+      assistant.itemId = id
       const defaults: Record<DistillLevel, DistillItemDisposition> = {
         outline: keptAssistants.get('outline')!.has(assistant) ? 'keep' : 'drop',
         summary: keptAssistants.get('summary')!.has(assistant) ? 'keep' : 'drop',
@@ -858,28 +814,19 @@ function buildTurnCatalog(
       assistant.defaults = defaults
       const nonToolBlocks = assistant.content.filter(block => block.type !== 'reasoning' && block.type !== 'tool-call')
       items.push({
-        id: itemId,
-        kind: 'assistant',
-        closing: summaryClosing.has(assistant),
-        label: singleLineExcerpt(assistant.texts.join(' ') || '(media)', 80),
+        id,
         tokens: estimateBlocksTokens(nonToolBlocks),
         defaults,
+        ...(assistant.id === undefined ? {} : { ref: assistant.id }),
       })
     }
 
     for (const block of assistant.content) {
       if (block.type === 'reasoning') {
         if (typeof block.text === 'string' && block.text.trim() !== '') {
-          if (firstThinkText === undefined) {
-            firstThinkText = block.text
+          if (thinkPlaceholderIndex === undefined) {
             thinkPlaceholderIndex = items.length
-            items.push({
-              id: `t${turnNum}:think`,
-              kind: 'reasoning',
-              label: '',
-              tokens: 0,
-              defaults: { outline: 'drop', summary: 'drop', detailed: 'keep' },
-            })
+            items.push({ id: `t${turnNum}:think`, tokens: 0, defaults: { outline: 'drop', summary: 'drop', detailed: 'keep' } })
           }
           if (remainingThinkChars >= 40) {
             const trimmed = trimHeadTail(block.text, remainingThinkChars, false)
@@ -890,31 +837,22 @@ function buildTurnCatalog(
       } else if (block.type === 'tool-call') {
         const tool = typeof block.id === 'string' ? toolById.get(block.id) : undefined
         if (tool === undefined) continue
-        const itemId = `t${turnNum}:tool:${++toolOrd}`
-        tool.itemId = itemId
-        const tone = tool.interactive ? 'interactive' : tool.problem ? 'problem' : 'routine'
-        const defaults: Record<DistillLevel, DistillItemDisposition> = tone === 'interactive'
+        const id = `t${turnNum}:tool:${++toolOrd}`
+        tool.itemId = id
+        const defaults: Record<DistillLevel, DistillItemDisposition> = tool.interactive
           ? { outline: 'keep', summary: 'keep', detailed: 'keep' }
-          : tone === 'problem'
+          : tool.problem
             ? { outline: 'drop', summary: 'keep', detailed: 'keep' }
             : { outline: 'drop', summary: 'fold', detailed: 'keep' }
         tool.defaults = defaults
         const bounded = boundToolPayload('detailed', tool, tool.resultBlocks, tool.rawMeta, tool.resultText)
-        const ptcDispatches = tool.ptcDispatches?.map(sub => {
-          const subBounded = boundToolPayload('detailed', sub, sub.content, sub.meta)
-          return { ...sub, content: subBounded.blocks }
-        })
+        const ptcDispatches = tool.ptcDispatches?.map(sub => ({
+          ...sub,
+          content: boundToolPayload('detailed', sub, sub.content, sub.meta).blocks,
+        }))
         const tokens = 8 + estimateTextTokens(tool.name) + estimateTextTokens(tool.arguments)
           + estimateBlocksTokens(bounded.blocks) + estimatePtcInteractiveTokens(ptcDispatches)
-        items.push({
-          id: itemId,
-          kind: 'tool',
-          toolName: tool.name,
-          tone,
-          label: tool.label,
-          tokens,
-          defaults,
-        })
+        items.push({ id, tokens, defaults, ...(tool.problem ? { problem: true } : {}), ref: tool.callId })
       } else {
         emitAssistantItem()
       }
@@ -923,12 +861,10 @@ function buildTurnCatalog(
   }
 
   let thinkItemId: string | undefined
-  if (firstThinkText !== undefined && thinkPlaceholderIndex !== undefined) {
+  if (thinkPlaceholderIndex !== undefined) {
     thinkItemId = `t${turnNum}:think`
     items[thinkPlaceholderIndex] = {
       id: thinkItemId,
-      kind: 'reasoning',
-      label: singleLineExcerpt(firstThinkText, 80),
       tokens: Math.max(thinkTokens, 1),
       defaults: { outline: 'drop', summary: 'drop', detailed: 'keep' },
     }
@@ -1359,26 +1295,90 @@ function fallbackNoteText(
     : formatNoReplyNote(endedReasonLabel, locale)
 }
 
-function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string | undefined): PlannedTurn {
+function turnHasOverrides(
+  turnNum: number,
+  overrides: Readonly<Record<string, DistillOverrideDisposition>> | undefined,
+): boolean {
+  if (overrides === undefined) return false
+  const prefix = `t${turnNum}:`
+  for (const key of Object.keys(overrides)) {
+    if (key.startsWith(prefix)) return true
+  }
+  return false
+}
+
+function planTurnForTier(
+  turn: SettledTurn,
+  level: DistillLevel,
+  locale: string | undefined,
+  itemOverrides?: Readonly<Record<string, DistillOverrideDisposition>>,
+): PlannedTurn {
+  const hasOverrides = turnHasOverrides(turn.turn, itemOverrides)
   const keptInputIndices = new Set<number>()
   let firstNonEphemeralInputIndex: number | undefined
   turn.entries.forEach((entry, index) => {
-    if (entry.kind !== 'input') return
-    if (entry.input.inputClass !== 'ephemeral-env' && firstNonEphemeralInputIndex === undefined) {
-      firstNonEphemeralInputIndex = index
-    }
-    if (keepInputForLevel(entry.input.inputClass, level)) keptInputIndices.add(index)
+    if (entry.kind !== 'input' || entry.input.inputClass === 'ephemeral-env') return
+    if (firstNonEphemeralInputIndex === undefined) firstNonEphemeralInputIndex = index
+    const ov = entry.input.itemId !== undefined ? itemOverrides?.[entry.input.itemId] : undefined
+    const keep = ov !== undefined ? ov === 'keep' : keepInputForLevel(entry.input.inputClass, level)
+    if (keep) keptInputIndices.add(index)
   })
-  if (keptInputIndices.size === 0 && firstNonEphemeralInputIndex !== undefined) {
+  if (!hasOverrides && keptInputIndices.size === 0 && firstNonEphemeralInputIndex !== undefined) {
     keptInputIndices.add(firstNonEphemeralInputIndex)
   }
 
+  const keepReasoning = turn.thinkItemId !== undefined
+    && ((itemOverrides?.[turn.thinkItemId] ?? (level === 'detailed' ? 'keep' : 'drop')) === 'keep')
+  const resolveTool = (tool: ExtractedTool) => {
+    const ov = tool.itemId !== undefined ? itemOverrides?.[tool.itemId] : undefined
+    const disp: DistillItemDisposition = ov ?? (
+      tool.interactive || level === 'detailed'
+        ? 'keep'
+        : level === 'summary'
+          ? (tool.problem ? 'keep' : 'fold')
+          : 'drop'
+    )
+    return { ov, disp }
+  }
+  let manuallyDroppedOutput = false
+  if (hasOverrides) {
+    let hasSurviving = keptInputIndices.size > 0 || keepReasoning
+    for (const entry of turn.entries) {
+      if (entry.kind !== 'assistant') continue
+      const { assistant } = entry
+      if (assistant.itemId !== undefined) {
+        const ov = itemOverrides?.[assistant.itemId]
+        if (ov === 'drop') manuallyDroppedOutput = true
+        if ((ov ?? assistant.defaults![level]) === 'keep') hasSurviving = true
+      }
+      for (const tool of assistant.tools) {
+        const { ov, disp } = resolveTool(tool)
+        if (ov === 'drop') manuallyDroppedOutput = true
+        if (disp !== 'drop' || (ov !== 'drop' && (tool.ptcDispatches ?? []).some(sub => sub.interactive))) {
+          hasSurviving = true
+        }
+      }
+    }
+    if (!hasSurviving) {
+      return {
+        isEmpty: true,
+        steps: [],
+        trailingGoalChanges: turn.trailingGoalChanges,
+        tokens: 0,
+        keptTools: 0,
+        foldedTools: 0,
+        droppedTools: turn.toolCount,
+        keptProblems: 0,
+      }
+    }
+  }
+
   const segments = segmentTurnEntries(turn.entries, keptInputIndices)
-  const lastSegment = segments.at(-1)!
-  if (keptInputIndices.size === 0 && firstNonEphemeralInputIndex === undefined) {
-    lastSegment.leading.unshift({
+  if (keptInputIndices.size === 0 && (hasOverrides || firstNonEphemeralInputIndex === undefined)) {
+    const text = hasOverrides ? formatOmittedInputNote(locale) : '(empty prompt)'
+    segments[hasOverrides ? 0 : segments.length - 1]!.leading.unshift({
       kind: 'input',
-      input: { source: { kind: 'user' }, inputClass: 'core', content: [{ type: 'text', text: '(empty prompt)' }], text: '(empty prompt)' },
+      input: { source: { kind: 'user' }, inputClass: 'core', content: [{ type: 'text', text }], text },
     })
   }
 
@@ -1389,6 +1389,21 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
   let droppedTools = 0
   let keptProblems = 0
   let remainingReasoningChars = REASONING_MAX_CHARS
+
+  const takeReasoning = (assistant: ExtractedAssistant): { readonly blocks: Record<string, unknown>[]; readonly modified: boolean } => {
+    const blocks: Record<string, unknown>[] = []
+    let modified = false
+    for (const block of assistant.content) {
+      if (block.type !== 'reasoning') continue
+      if (keepReasoning && typeof block.text === 'string' && block.text.trim() !== '' && remainingReasoningChars >= 40) {
+        const trimmed = trimHeadTail(block.text, remainingReasoningChars, false)
+        remainingReasoningChars = Math.max(0, remainingReasoningChars - trimmed.text.length)
+        if (trimmed.shortened) modified = true
+        blocks.push({ type: 'reasoning', text: trimmed.text })
+      } else modified = true
+    }
+    return { blocks, modified }
+  }
 
   const planTool = (tool: ExtractedTool): PlannedTool => {
     keptTools += 1
@@ -1410,6 +1425,7 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
     tokens += 8 + estimateTextTokens(tool.name) + estimateTextTokens(tool.arguments)
       + estimateBlocksTokens(bounded.blocks) + estimatePtcInteractiveTokens(ptcDispatches)
     return {
+      ...(tool.itemId === undefined ? {} : { itemId: tool.itemId }),
       callId: tool.callId,
       name: tool.name,
       arguments: tool.arguments,
@@ -1447,12 +1463,13 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
     if (level === 'detailed') {
       for (const assistant of segment.assistants) {
         const toolById = new Map(assistant.tools.map(tool => [tool.callId, tool]))
+        const keepMsg = assistant.itemId === undefined || (itemOverrides?.[assistant.itemId] ?? 'keep') === 'keep'
         const blocks: Record<string, unknown>[] = []
         const plannedTools: PlannedTool[] = []
         let modified = assistant.hadDroppedToolCalls
         for (const block of assistant.content) {
           if (block.type === 'reasoning') {
-            if (typeof block.text === 'string' && block.text.trim() !== '' && remainingReasoningChars >= 40) {
+            if (keepReasoning && typeof block.text === 'string' && block.text.trim() !== '' && remainingReasoningChars >= 40) {
               const trimmed = trimHeadTail(block.text, remainingReasoningChars, false)
               remainingReasoningChars = Math.max(0, remainingReasoningChars - trimmed.text.length)
               if (trimmed.shortened) modified = true
@@ -1462,18 +1479,32 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
             modified = true
             const matched = typeof block.id === 'string' ? toolById.get(block.id) : undefined
             if (matched === undefined) continue
-            const planned = planTool(matched)
-            plannedTools.push(planned)
-            blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
-          } else {
+            const { ov, disp } = resolveTool(matched)
+            if (disp === 'keep') {
+              const planned = planTool(matched)
+              plannedTools.push(planned)
+              blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
+            } else {
+              droppedTools += 1
+              if (ov !== 'drop') {
+                for (const sub of matched.ptcDispatches ?? []) {
+                  if (!sub.interactive) continue
+                  const planned = planTool(promotePtcDispatch(sub))
+                  plannedTools.push(planned)
+                  blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
+                }
+              }
+            }
+          } else if (keepMsg) {
             blocks.push(block)
-          }
+          } else modified = true
         }
         if (blocks.length === 0) continue
         tokens += estimateBlocksTokens(blocks)
         segmentSteps.push({
           leading: takeLeading(),
           assistant: {
+            ...(assistant.itemId === undefined ? {} : { itemId: assistant.itemId }),
             blocks,
             source: assistantSourceOf(assistant.source, level, modified),
             sourceMessageIds: assistant.id === undefined ? [] : [assistant.id],
@@ -1483,49 +1514,67 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
         })
       }
     } else {
-      const keepProblems = level === 'summary'
+      const pendingReasoning: Record<string, unknown>[] = []
       const pendingRoutine: ExtractedTool[] = []
       const pendingMedia: Record<string, unknown>[] = []
+      const toolEmitting = segment.assistants.map(assistant => assistant.tools.some(tool => {
+        const { ov, disp } = resolveTool(tool)
+        return disp === 'keep' || (ov !== 'drop' && (tool.ptcDispatches ?? []).some(sub => sub.interactive))
+      }))
+      const lastToolEmittedIdx = toolEmitting.lastIndexOf(true)
+      const tailCandidates = segment.assistants
+        .slice(lastToolEmittedIdx + 1)
+        .filter(a => (a.itemId !== undefined ? itemOverrides?.[a.itemId] : undefined) !== 'drop')
+      const tailSet = trailingAssistantSet(tailCandidates)
       let lastEmittedIdx = -1
+
       for (let i = 0; i < segment.assistants.length; i += 1) {
         const assistant = segment.assistants[i]!
+        const msgOv = assistant.itemId !== undefined ? itemOverrides?.[assistant.itemId] : undefined
+        const stepReasoning = keepReasoning ? takeReasoning(assistant).blocks : []
         const keptStepTools: ExtractedTool[] = []
         const routineTools: ExtractedTool[] = []
         for (const tool of assistant.tools) {
-          if (tool.interactive || (keepProblems && tool.problem)) {
-            keptStepTools.push(tool)
+          const { ov, disp } = resolveTool(tool)
+          if (disp === 'keep') keptStepTools.push(tool)
+          else if (disp === 'fold') {
+            routineTools.push(tool)
+            keptStepTools.push(...(tool.ptcDispatches ?? []).filter(sub => sub.interactive).map(promotePtcDispatch))
           } else {
-            const promoted = (tool.ptcDispatches ?? [])
-              .filter(sub => sub.interactive)
-              .map(promotePtcDispatch)
-            if (promoted.length > 0) keptStepTools.push(...promoted)
-            if (keepProblems) routineTools.push(tool)
-            else droppedTools += 1
+            droppedTools += 1
+            if (ov !== 'drop') {
+              keptStepTools.push(...(tool.ptcDispatches ?? []).filter(sub => sub.interactive).map(promotePtcDispatch))
+            }
           }
         }
-        if (keptStepTools.length === 0) {
-          if (keepProblems) pendingRoutine.push(...routineTools)
-          pendingMedia.push(...assistant.mediaBlocks)
+        const forceEmitMsg = hasOverrides && msgOv === 'keep' && !tailSet.has(assistant)
+        if (keptStepTools.length === 0 && !forceEmitMsg) {
+          pendingReasoning.push(...stepReasoning)
+          pendingRoutine.push(...routineTools)
+          if (msgOv !== 'drop') pendingMedia.push(...assistant.mediaBlocks)
           continue
         }
-        const blocks: Record<string, unknown>[] = []
-        if (keepProblems) {
-          pushDigest(pendingRoutine, blocks)
-          pendingRoutine.length = 0
-        }
-        blocks.push(...pendingMedia, ...assistant.mediaBlocks)
+        const blocks: Record<string, unknown>[] = [...pendingReasoning, ...stepReasoning]
+        pendingReasoning.length = 0
+        pushDigest(pendingRoutine, blocks)
+        pendingRoutine.length = 0
+        blocks.push(...pendingMedia)
         pendingMedia.length = 0
-        if (assistant.texts.length > 0) blocks.push({ type: 'text', text: assistant.texts.join('\n\n') })
+        if (msgOv !== 'drop') {
+          blocks.push(...assistant.mediaBlocks)
+          if (assistant.texts.length > 0) blocks.push({ type: 'text', text: assistant.texts.join('\n\n') })
+        }
         const plannedTools = keptStepTools.map(planTool)
         for (const planned of plannedTools) {
           blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
         }
         tokens += estimateBlocksTokens(blocks)
-        if (keepProblems) pendingRoutine.push(...routineTools)
+        pendingRoutine.push(...routineTools)
         lastEmittedIdx = i
         segmentSteps.push({
           leading: takeLeading(),
           assistant: {
+            ...(assistant.itemId === undefined ? {} : { itemId: assistant.itemId }),
             blocks,
             source: assistantSourceOf(assistant.source, level, true),
             sourceMessageIds: assistant.id === undefined ? [] : [assistant.id],
@@ -1534,24 +1583,31 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
           goalChangesAfter: [],
         })
       }
-      const tail = trailingAssistantTail(segment.assistants.slice(lastEmittedIdx + 1))
-      const hasClosing = pendingRoutine.length > 0 || pendingMedia.length > 0 || tail.texts.length > 0
+      const closingCandidates = segment.assistants
+        .slice(lastEmittedIdx + 1)
+        .filter(a => (a.itemId !== undefined ? itemOverrides?.[a.itemId] : undefined) !== 'drop')
+      const tail = trailingAssistantTail(closingCandidates)
+      const hasClosing = pendingReasoning.length > 0 || pendingRoutine.length > 0 || pendingMedia.length > 0 || tail.texts.length > 0
       const needNote = isFinalSegment && !hasClosing
       if (hasClosing || needNote) {
-        const blocks: Record<string, unknown>[] = [...pendingMedia]
+        const blocks: Record<string, unknown>[] = [...pendingReasoning, ...pendingMedia]
         pushDigest(pendingRoutine, blocks)
         const reply = tail.texts.join('\n\n').trim()
         if (reply !== '') blocks.push({ type: 'text', text: reply })
         else if (needNote) {
           blocks.push({
             type: 'text',
-            text: fallbackNoteText(segment.leading, segment.assistants.length > 0, turn.endedReasonLabel, locale),
+            text: hasOverrides && manuallyDroppedOutput
+              ? formatOmittedReplyNote(locale)
+              : fallbackNoteText(segment.leading, segment.assistants.length > 0, turn.endedReasonLabel, locale),
           })
         }
         tokens += estimateBlocksTokens(blocks)
+        const closingItemId = closingCandidates.filter(a => a.itemId !== undefined && tailSet.has(a)).at(-1)?.itemId
         segmentSteps.push({
           leading: takeLeading(),
           assistant: {
+            ...(closingItemId === undefined ? {} : { itemId: closingItemId }),
             blocks,
             source: assistantSourceOf(tail.source ?? segment.assistants.at(-1)?.source, level, true),
             sourceMessageIds: tail.sourceMessageIds,
@@ -1573,345 +1629,14 @@ function planTurnForTier(turn: SettledTurn, level: DistillLevel, locale: string 
       const leading = takeLeading()
       const blocks: Record<string, unknown>[] = [{
         type: 'text',
-        text: fallbackNoteText(leading, segment.assistants.length > 0, turn.endedReasonLabel, locale),
+        text: hasOverrides && manuallyDroppedOutput
+          ? formatOmittedReplyNote(locale)
+          : fallbackNoteText(leading, segment.assistants.length > 0, turn.endedReasonLabel, locale),
       }]
       tokens += estimateBlocksTokens(blocks)
       segmentSteps.push({
         leading,
         assistant: { blocks, source: assistantSourceOf(segment.assistants.at(-1)?.source, level, true), sourceMessageIds: [] },
-        tools: [],
-        goalChangesAfter: [],
-      })
-    }
-    if (segment.trailingGoalChanges.length > 0) {
-      const last = segmentSteps[segmentSteps.length - 1]!
-      segmentSteps[segmentSteps.length - 1] = { ...last, goalChangesAfter: [...last.goalChangesAfter, ...segment.trailingGoalChanges] }
-    }
-    steps.push(...segmentSteps)
-  }
-
-  return { steps, trailingGoalChanges: turn.trailingGoalChanges, tokens, keptTools, foldedTools, droppedTools, keptProblems }
-}
-
-function turnHasOverrides(
-  turnNum: number,
-  overrides: Readonly<Record<string, DistillOverrideDisposition>> | undefined,
-): boolean {
-  if (overrides === undefined) return false
-  const prefix = `t${turnNum}:`
-  for (const key of Object.keys(overrides)) {
-    if (key.startsWith(prefix)) return true
-  }
-  return false
-}
-
-function planTurnWithOverrides(
-  turn: SettledTurn,
-  level: DistillLevel,
-  locale: string | undefined,
-  itemOverrides: Readonly<Record<string, DistillOverrideDisposition>>,
-): PlannedTurn {
-  const keptInputIndices = new Set<number>()
-  let hasAnySurvivingItem = false
-  turn.entries.forEach((entry, index) => {
-    if (entry.kind !== 'input' || entry.input.inputClass === 'ephemeral-env') return
-    const disp = (entry.input.itemId !== undefined ? itemOverrides[entry.input.itemId] : undefined) ?? entry.input.defaults![level]
-    if (disp === 'keep') {
-      keptInputIndices.add(index)
-      hasAnySurvivingItem = true
-    }
-  })
-
-  const keepReasoning = turn.thinkItemId !== undefined
-    && (itemOverrides[turn.thinkItemId] ?? (level === 'detailed' ? 'keep' : 'drop')) === 'keep'
-  if (keepReasoning) hasAnySurvivingItem = true
-
-  let manuallyDroppedSomething = false
-  for (const entry of turn.entries) {
-    if (entry.kind !== 'assistant') continue
-    const assistant = entry.assistant
-    if (assistant.itemId !== undefined) {
-      const ov = itemOverrides[assistant.itemId]
-      if (ov === 'drop') manuallyDroppedSomething = true
-      if ((ov ?? assistant.defaults![level]) === 'keep') hasAnySurvivingItem = true
-    }
-    for (const tool of assistant.tools) {
-      const ov = tool.itemId !== undefined ? itemOverrides[tool.itemId] : undefined
-      if (ov === 'drop') manuallyDroppedSomething = true
-      const disp = ov ?? tool.defaults![level]
-      if (disp === 'keep' || disp === 'fold') hasAnySurvivingItem = true
-      else if (ov !== 'drop' && (tool.ptcDispatches ?? []).some(sub => sub.interactive)) hasAnySurvivingItem = true
-    }
-  }
-
-  if (!hasAnySurvivingItem) {
-    return {
-      isEmpty: true,
-      steps: [],
-      trailingGoalChanges: turn.trailingGoalChanges,
-      tokens: 0,
-      keptTools: 0,
-      foldedTools: 0,
-      droppedTools: turn.toolCount,
-      keptProblems: 0,
-    }
-  }
-
-  const segments = segmentTurnEntries(turn.entries, keptInputIndices)
-  if (keptInputIndices.size === 0) {
-    const note = formatOmittedInputNote(locale)
-    segments[0]!.leading.unshift({
-      kind: 'input',
-      input: { source: { kind: 'user' }, inputClass: 'core', content: [{ type: 'text', text: note }], text: note },
-    })
-  }
-
-  const steps: PlannedStep[] = []
-  let tokens = 0
-  let keptTools = 0
-  let foldedTools = 0
-  let droppedTools = 0
-  let keptProblems = 0
-  let remainingReasoningChars = REASONING_MAX_CHARS
-
-  const planTool = (tool: ExtractedTool): PlannedTool => {
-    keptTools += 1
-    if (tool.problem) keptProblems += 1
-    const bounded = boundToolPayload(level, tool, tool.resultBlocks, tool.rawMeta, tool.resultText)
-    const meta = isRecord(bounded.meta) ? bounded.meta : undefined
-    const isError = tool.name === 'bash' ? false : tool.isError
-    const ptcDispatches = tool.ptcDispatches === undefined || tool.ptcDispatches.length === 0
-      ? undefined
-      : tool.ptcDispatches.map(sub => {
-        const subBounded = boundToolPayload(level, sub, sub.content, sub.meta)
-        return {
-          ...sub,
-          content: subBounded.blocks,
-          ...(subBounded.meta === undefined ? {} : { meta: subBounded.meta }),
-          ...(!sub.isError || sub.error === undefined ? {} : { error: sub.error }),
-        }
-      })
-    tokens += 8 + estimateTextTokens(tool.name) + estimateTextTokens(tool.arguments)
-      + estimateBlocksTokens(bounded.blocks) + estimatePtcInteractiveTokens(ptcDispatches)
-    return {
-      callId: tool.callId,
-      name: tool.name,
-      arguments: tool.arguments,
-      ...(meta === undefined ? {} : { meta }),
-      ...(!isError || tool.rawError === undefined ? {} : { error: tool.rawError }),
-      isError,
-      blocks: bounded.blocks,
-      ...(tool.presentedFiles === undefined ? {} : { presentedFiles: tool.presentedFiles }),
-      ...(ptcDispatches === undefined ? {} : { ptcDispatches }),
-    }
-  }
-
-  const pushDigest = (routineTools: readonly ExtractedTool[], blocks: Record<string, unknown>[]): void => {
-    if (routineTools.length === 0) return
-    foldedTools += routineTools.length
-    const digest = formatFoldedDigest(routineTools, locale)
-    tokens += estimateTextTokens(digest) + 2
-    blocks.push({ type: 'text', text: digest })
-  }
-
-  for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
-    const segment = segments[segIdx]!
-    const isFinalSegment = segIdx === segments.length - 1
-    let leadingPending = segment.leading.length > 0
-    const takeLeading = (): readonly LeadingItem[] => {
-      if (!leadingPending) return []
-      leadingPending = false
-      for (const item of segment.leading) {
-        if (item.kind === 'input') tokens += estimateBlocksTokens(item.input.content)
-      }
-      return segment.leading
-    }
-
-    const segmentSteps: PlannedStep[] = []
-    const pendingReasoning: Record<string, unknown>[] = []
-    const pendingRoutine: ExtractedTool[] = []
-    let lastSource: Record<string, unknown> | undefined
-    const pendingSourceMessageIds: string[] = []
-
-    for (const assistant of segment.assistants) {
-      lastSource = assistant.source ?? lastSource
-      const toolById = new Map(assistant.tools.map(tool => [tool.callId, tool]))
-      const hasContent = assistant.itemId !== undefined
-      const keepContent = hasContent && (itemOverrides[assistant.itemId!] ?? assistant.defaults![level]) === 'keep'
-
-      if (level === 'detailed') {
-        const blocks: Record<string, unknown>[] = []
-        const plannedTools: PlannedTool[] = []
-        let modified = assistant.hadDroppedToolCalls
-        for (const block of assistant.content) {
-          if (block.type === 'reasoning') {
-            if (keepReasoning && typeof block.text === 'string' && block.text.trim() !== '' && remainingReasoningChars >= 40) {
-              const trimmed = trimHeadTail(block.text, remainingReasoningChars, false)
-              remainingReasoningChars = Math.max(0, remainingReasoningChars - trimmed.text.length)
-              if (trimmed.shortened) modified = true
-              blocks.push({ type: 'reasoning', text: trimmed.text })
-            } else {
-              modified = true
-            }
-          } else if (block.type === 'tool-call') {
-            modified = true
-            const tool = typeof block.id === 'string' ? toolById.get(block.id) : undefined
-            if (tool === undefined) continue
-            const ov = tool.itemId !== undefined ? itemOverrides[tool.itemId] : undefined
-            const disp = ov ?? tool.defaults![level]
-            if (disp === 'keep') {
-              const planned = planTool(tool)
-              plannedTools.push(planned)
-              blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
-            } else if (disp === 'fold') {
-              pendingRoutine.push(tool)
-              for (const sub of tool.ptcDispatches ?? []) {
-                if (!sub.interactive) continue
-                const planned = planTool(promotePtcDispatch(sub))
-                plannedTools.push(planned)
-                blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
-              }
-            } else {
-              droppedTools += 1
-              if (ov !== 'drop') {
-                for (const sub of tool.ptcDispatches ?? []) {
-                  if (!sub.interactive) continue
-                  const planned = planTool(promotePtcDispatch(sub))
-                  plannedTools.push(planned)
-                  blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
-                }
-              }
-            }
-          } else if (keepContent) {
-            blocks.push(block)
-          } else {
-            modified = true
-          }
-        }
-        if (blocks.length === 0) continue
-        if (pendingReasoning.length > 0 || pendingRoutine.length > 0) {
-          modified = true
-          const prefix: Record<string, unknown>[] = [...pendingReasoning]
-          pendingReasoning.length = 0
-          pushDigest(pendingRoutine, prefix)
-          pendingRoutine.length = 0
-          blocks.unshift(...prefix)
-        }
-        tokens += estimateBlocksTokens(blocks)
-        segmentSteps.push({
-          leading: takeLeading(),
-          assistant: {
-            blocks,
-            source: assistantSourceOf(assistant.source, level, modified),
-            sourceMessageIds: assistant.id === undefined ? [] : [assistant.id],
-          },
-          tools: plannedTools,
-          goalChangesAfter: [],
-        })
-        continue
-      }
-
-      const stepReasoning: Record<string, unknown>[] = []
-      if (keepReasoning) {
-        for (const block of assistant.content) {
-          if (block.type === 'reasoning' && typeof block.text === 'string' && block.text.trim() !== '' && remainingReasoningChars >= 40) {
-            const trimmed = trimHeadTail(block.text, remainingReasoningChars, false)
-            remainingReasoningChars = Math.max(0, remainingReasoningChars - trimmed.text.length)
-            stepReasoning.push({ type: 'reasoning', text: trimmed.text })
-          }
-        }
-      }
-
-      const keptStepTools: ExtractedTool[] = []
-      const routineTools: ExtractedTool[] = []
-      for (const tool of assistant.tools) {
-        const ov = tool.itemId !== undefined ? itemOverrides[tool.itemId] : undefined
-        const disp = ov ?? tool.defaults![level]
-        if (disp === 'keep') {
-          keptStepTools.push(tool)
-        } else if (disp === 'fold') {
-          routineTools.push(tool)
-          for (const sub of tool.ptcDispatches ?? []) {
-            if (sub.interactive) keptStepTools.push(promotePtcDispatch(sub))
-          }
-        } else {
-          droppedTools += 1
-          if (ov !== 'drop') {
-            for (const sub of tool.ptcDispatches ?? []) {
-              if (sub.interactive) keptStepTools.push(promotePtcDispatch(sub))
-            }
-          }
-        }
-      }
-
-      if (keptStepTools.length === 0 && !keepContent) {
-        pendingReasoning.push(...stepReasoning)
-        pendingRoutine.push(...routineTools)
-        if (assistant.id !== undefined) pendingSourceMessageIds.push(assistant.id)
-        continue
-      }
-
-      const blocks: Record<string, unknown>[] = [...pendingReasoning, ...stepReasoning]
-      pendingReasoning.length = 0
-      pushDigest(pendingRoutine, blocks)
-      pendingRoutine.length = 0
-      if (keepContent) {
-        blocks.push(...assistant.mediaBlocks)
-        if (assistant.texts.length > 0) blocks.push({ type: 'text', text: assistant.texts.join('\n\n') })
-      }
-      const plannedTools = keptStepTools.map(planTool)
-      for (const planned of plannedTools) {
-        blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
-      }
-      tokens += estimateBlocksTokens(blocks)
-      pendingRoutine.push(...routineTools)
-      const sourceMessageIds = [...pendingSourceMessageIds, ...(assistant.id === undefined ? [] : [assistant.id])]
-      pendingSourceMessageIds.length = 0
-      segmentSteps.push({
-        leading: takeLeading(),
-        assistant: {
-          blocks,
-          source: assistantSourceOf(assistant.source, level, true),
-          sourceMessageIds,
-        },
-        tools: plannedTools,
-        goalChangesAfter: [],
-      })
-    }
-
-    if (pendingReasoning.length > 0 || pendingRoutine.length > 0) {
-      const blocks: Record<string, unknown>[] = [...pendingReasoning]
-      pushDigest(pendingRoutine, blocks)
-      tokens += estimateBlocksTokens(blocks)
-      segmentSteps.push({
-        leading: takeLeading(),
-        assistant: {
-          blocks,
-          source: assistantSourceOf(lastSource, level, true),
-          sourceMessageIds: pendingSourceMessageIds,
-        },
-        tools: [],
-        goalChangesAfter: [],
-      })
-    }
-
-    if (segmentSteps.length === 0 && !isFinalSegment) {
-      const leading = takeLeading()
-      if (leading.length > 0 || segment.trailingGoalChanges.length > 0) {
-        steps.push({ leading, tools: [], goalChangesAfter: segment.trailingGoalChanges })
-      }
-      continue
-    }
-    if (segmentSteps.length === 0) {
-      const leading = takeLeading()
-      const note = manuallyDroppedSomething && segment.assistants.length > 0
-        ? formatOmittedReplyNote(locale)
-        : fallbackNoteText(leading, segment.assistants.length > 0, turn.endedReasonLabel, locale)
-      const blocks: Record<string, unknown>[] = [{ type: 'text', text: note }]
-      tokens += estimateBlocksTokens(blocks)
-      segmentSteps.push({
-        leading,
-        assistant: { blocks, source: assistantSourceOf(lastSource, level, true), sourceMessageIds: [] },
         tools: [],
         goalChangesAfter: [],
       })
@@ -2033,9 +1758,7 @@ function emitDistilledFromAnalyzed(
     const turn = analyzed.turns[idx]!
     const planned = !hasSelection && preplanned !== undefined
       ? preplanned[idx]!
-      : turnHasOverrides(turn.turn, itemOverrides)
-        ? planTurnWithOverrides(turn, options.level, options.locale, itemOverrides!)
-        : planTurnForTier(turn, options.level, options.locale)
+      : planTurnForTier(turn, options.level, options.locale, itemOverrides)
     if (!planned.isEmpty) surviving.push({ turn, turnIndex: idx, planned })
   }
   if (surviving.length === 0) throw emptySelectionError()
@@ -2110,12 +1833,12 @@ function emitDistilledFromAnalyzed(
 
       for (const item of step.leading) {
         if (item.kind === 'goal-change') emit('goal/change', item.data)
-        else emit('user/message', { id: randomUUID(), role: 'user', source: item.input.source, content: item.input.content }, true)
+        else emit('user/message', { id: item.input.itemId ?? randomUUID(), role: 'user', source: item.input.source, content: item.input.content }, true)
       }
 
       const stepCallIds = new Map<string, string>()
       const resolvedTools = step.tools.map(tool => {
-        const callId = allocUniqueId(tool.callId, usedCallIds, `distill-t${turnNum}`)
+        const callId = allocUniqueId(tool.callId, usedCallIds, tool.itemId ?? `distill-t${turnNum}`)
         if (callId !== tool.callId) stepCallIds.set(tool.callId, callId)
         return { tool, callId }
       })
@@ -2124,7 +1847,9 @@ function emitDistilledFromAnalyzed(
         const preferred = step.assistant.sourceMessageIds.at(-1)
         const emittedAssistantId = preferred !== undefined && !usedAssistantIds.has(preferred)
           ? preferred
-          : randomUUID()
+          : (step.assistant.itemId !== undefined && !usedAssistantIds.has(step.assistant.itemId)
+              ? step.assistant.itemId
+              : randomUUID())
         usedAssistantIds.add(emittedAssistantId)
         for (const sourceId of step.assistant.sourceMessageIds) assistantIdRemap.set(sourceId, emittedAssistantId)
         const blocks = stepCallIds.size === 0

@@ -20,8 +20,11 @@ import {
   useState,
   type CSSProperties,
   type ReactNode,
+  type RefObject,
 } from 'react'
+import { createPortal } from 'react-dom'
 import type { ISessions, SessionReference, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { UseChat } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ConversationViewsProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {
   PropsLocale,
@@ -34,9 +37,10 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import {
   Button,
   Checkbox,
-  IconChecklistOutlineRegular,
+  IconCheckOutlineRegular,
   IconChevronDownOutlineRegular,
   IconChevronLeftOutlineRegular,
+  IconEyeOutlineRegular,
   IconWarningOutlineRegular,
   Menu,
   SegmentedControl,
@@ -51,7 +55,6 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { fetchBridge } from '@miorin/dsh-http-bridge/client'
 import { DISTILL_NATIVE_SELECTOR, distillGuard, inLayer } from './controls.js'
-import { DistillOutlinePanel } from './distill-outline.js'
 import {
   DISTILL_CREATE_PATH,
   DISTILL_PREVIEW_PATH,
@@ -61,7 +64,8 @@ import {
   turnOfItemId,
   type DistillCreateResponse,
   type DistillHistoryMode,
-  type DistillItemPreview,
+  type DistillItemDisposition,
+  type DistillItemMeta,
   type DistillLevel,
   type DistillOverrideDisposition,
   type DistillPreviewResponse,
@@ -77,12 +81,32 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap { [DISTILL_NS]: unknown }
 }
 
+export interface DistillNodeTargets {
+  readonly itemId?: string
+  readonly inlineThinkId?: string
+}
+
+export interface DistillInlineBindings {
+  readonly showOmitted: boolean
+  readonly previewTurns: readonly number[]
+  readonly isTurnIncluded: (sourceTurn: number) => boolean
+  readonly itemDisposition: (sourceTurn: number, itemId: string) => DistillItemDisposition | undefined
+  readonly resolveNodeItemId: (
+    sourceTurn: number,
+    flowKind: string,
+    groupPart: string | undefined,
+    node: { readonly id?: string; readonly data?: unknown } | undefined,
+  ) => DistillNodeTargets
+  readonly onToggleTurn: (sourceTurn: number) => void
+  readonly onToggleItem: (sourceTurn: number, itemId: string) => void
+}
+
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
     [DISTILL_CONVERSATION_SLOT]: {
       kind: 'single'
       scope: 'session'
-      owner: { target: SessionId; failure: ReactNode }
+      owner: { target: SessionId; failure: ReactNode; bindings?: DistillInlineBindings }
     }
   }
 }
@@ -155,14 +179,278 @@ function Chat({ renderSlot }: ConversationViewsProps) {
   return renderSlot('conversation.session', { view: 'chat' })
 }
 
+interface RowPortalDescriptor {
+  readonly key: string
+  readonly target: Element
+  readonly sourceTurn: number
+  readonly turnIncluded: boolean
+  readonly isTurnLead: boolean
+  readonly itemId?: string
+  readonly disp?: DistillItemDisposition
+}
+
+const TOOL_ITEM_ID_PREFIX_RE = /^(t[1-9]\d*:tool:[1-9]\d*)/
+const NON_ITEM_FLOW_KINDS = new Set(['turn-process', 'turn-tail'])
+
+/** Map a rendered ChatView node back to its deterministic distill item ID(s). */
+export function resolveDistillNodeTargets(
+  turn: DistillTurnPreview | undefined,
+  flowKind: string,
+  groupPart: string | undefined,
+  node: { readonly id?: string; readonly data?: unknown } | undefined,
+): DistillNodeTargets {
+  const items = turn?.items
+  if (turn === undefined || items === undefined || items.length === 0) return {}
+  const sourceTurn = turn.turn
+  const hasItem = (id: string): boolean => items.some(item => item.id === id)
+
+  if (flowKind === 'user' || flowKind === 'steering' || flowKind === 'context' || flowKind === 'turn-trigger') {
+    return typeof node?.id === 'string' && hasItem(node.id) ? { itemId: node.id } : {}
+  }
+  if (flowKind === 'compaction') {
+    const id = `t${sourceTurn}:in:1`
+    return hasItem(id) ? { itemId: id } : {}
+  }
+  if (flowKind === 'tool-call') {
+    const root = (node?.data as { readonly root?: { readonly callId?: string } } | undefined)?.root
+    const callId = typeof root?.callId === 'string' ? root.callId : node?.id
+    if (typeof callId !== 'string') return {}
+    const exact = items.find(item => item.id.startsWith(`t${sourceTurn}:tool:`) && (item.ref === callId || item.id === callId))
+    if (exact !== undefined) return { itemId: exact.id }
+    const prefixed = callId.match(TOOL_ITEM_ID_PREFIX_RE)
+    return prefixed !== null && hasItem(prefixed[1]!) ? { itemId: prefixed[1]! } : {}
+  }
+  if (flowKind === 'assistant-step') {
+    const thinkId = `t${sourceTurn}:think`
+    const hasThink = hasItem(thinkId)
+    const data = node?.data as {
+      readonly blocks?: readonly { readonly kind?: string; readonly text?: string }[]
+      readonly finalNode?: { readonly messageId?: string }
+    } | undefined
+    const blocks = Array.isArray(data?.blocks) ? data.blocks : []
+    const hasReasoningBlock = blocks.some(block => block.kind === 'reasoning' && typeof block.text === 'string' && block.text.trim() !== '')
+    const hasContentBlock = blocks.some(block => block.kind !== 'reasoning' && block.kind !== 'tool-call')
+    if (groupPart === 'reasoning' || (!hasContentBlock && hasReasoningBlock)) {
+      return hasThink ? { itemId: thinkId } : {}
+    }
+    const messageId = data?.finalNode?.messageId ?? node?.id
+    const outItem = typeof messageId === 'string'
+      ? items.find(item => item.id.startsWith(`t${sourceTurn}:out:`) && (item.ref === messageId || item.id === messageId))
+      : undefined
+    const inlineThinkId = groupPart === undefined && hasThink && hasReasoningBlock ? thinkId : undefined
+    return {
+      ...(outItem === undefined ? {} : { itemId: outItem.id }),
+      ...(inlineThinkId === undefined ? {} : { inlineThinkId }),
+    }
+  }
+  return {}
+}
+
+function samePortals(left: readonly RowPortalDescriptor[], right: readonly RowPortalDescriptor[]): boolean {
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!
+    const b = right[i]!
+    if (
+      a.key !== b.key
+      || a.target !== b.target
+      || a.sourceTurn !== b.sourceTurn
+      || a.turnIncluded !== b.turnIncluded
+      || a.isTurnLead !== b.isTurnLead
+      || a.itemId !== b.itemId
+      || a.disp !== b.disp
+    ) return false
+  }
+  return true
+}
+
+function isDistillControlNode(node: Node): boolean {
+  return node.nodeType === 1 && (node as Element).closest('.dsh-distill-row-controls') !== null
+}
+
+function DistillInlineControls({
+  rootRef,
+  useChat,
+  bindings,
+  t,
+}: {
+  readonly rootRef: RefObject<HTMLDivElement | null>
+  readonly useChat: UseChat
+  readonly bindings: DistillInlineBindings
+  readonly t: DistillT
+}) {
+  const nodeStore = useChat(snapshot => snapshot.nodes)
+  const [portals, setPortals] = useState<readonly RowPortalDescriptor[]>([])
+
+  useLayoutEffect(() => {
+    const root = rootRef.current
+    if (root === null || root.nodeType !== 1) return
+    const markedThink = new Set<Element>()
+
+    const scan = (): void => {
+      const next: RowPortalDescriptor[] = []
+      const seenTurns = new Set<number>()
+      const stillMarkedThink = new Set<Element>()
+
+      for (const el of root.querySelectorAll<HTMLElement>('[data-chat-turn]')) {
+        const emittedTurn = Number(el.dataset.chatTurn)
+        const sourceTurn = Number.isSafeInteger(emittedTurn) && emittedTurn >= 1
+          ? bindings.previewTurns[emittedTurn - 1]
+          : undefined
+        if (sourceTurn === undefined) {
+          el.removeAttribute('data-distill-turn-off')
+          el.removeAttribute('data-distill-disp')
+          continue
+        }
+        const turnIncluded = bindings.isTurnIncluded(sourceTurn)
+        if (turnIncluded) el.removeAttribute('data-distill-turn-off')
+        else el.setAttribute('data-distill-turn-off', '')
+
+        const nodeKey = el.dataset.chatNodeKey
+        if (!nodeKey) continue
+        const flowKind = el.dataset.chatFlowKind ?? ''
+        if (NON_ITEM_FLOW_KINDS.has(flowKind)) {
+          el.removeAttribute('data-distill-disp')
+          continue
+        }
+        const groupPart = el.dataset.chatGroupPart || undefined
+        const node = nodeStore.get(nodeKey) as { readonly id?: string; readonly data?: unknown } | undefined
+        const { itemId, inlineThinkId } = bindings.resolveNodeItemId(sourceTurn, flowKind, groupPart, node)
+        const isTurnLead = !seenTurns.has(sourceTurn) && (itemId !== undefined || flowKind === 'user' || flowKind === 'steering')
+        if (isTurnLead) seenTurns.add(sourceTurn)
+
+        const rawDisp = itemId !== undefined ? bindings.itemDisposition(sourceTurn, itemId) : undefined
+        const disp = rawDisp === undefined ? undefined : (turnIncluded ? rawDisp : 'drop')
+        if (disp !== undefined) el.setAttribute('data-distill-disp', disp)
+        else el.removeAttribute('data-distill-disp')
+
+        if (isTurnLead || itemId !== undefined) {
+          next.push({
+            key: `${nodeKey}:${groupPart ?? ''}`,
+            target: el,
+            sourceTurn,
+            turnIncluded,
+            isTurnLead,
+            ...(itemId === undefined ? {} : { itemId }),
+            ...(disp === undefined ? {} : { disp }),
+          })
+        }
+
+        if (inlineThinkId !== undefined) {
+          const thinkWrapper = el.querySelector('[data-disclosure-row]')?.parentElement
+          if (thinkWrapper !== null && thinkWrapper !== undefined) {
+            const thinkRaw = bindings.itemDisposition(sourceTurn, inlineThinkId)
+            const thinkDisp = thinkRaw === undefined ? undefined : (turnIncluded ? thinkRaw : 'drop')
+            thinkWrapper.setAttribute('data-distill-think-inline', '')
+            if (thinkDisp !== undefined) thinkWrapper.setAttribute('data-distill-disp', thinkDisp)
+            stillMarkedThink.add(thinkWrapper)
+            markedThink.add(thinkWrapper)
+            next.push({
+              key: `${nodeKey}:think-inline`,
+              target: thinkWrapper,
+              sourceTurn,
+              turnIncluded,
+              isTurnLead: false,
+              itemId: inlineThinkId,
+              ...(thinkDisp === undefined ? {} : { disp: thinkDisp }),
+            })
+          }
+        }
+      }
+
+      for (const stale of markedThink) {
+        if (!stillMarkedThink.has(stale)) {
+          stale.removeAttribute('data-distill-think-inline')
+          stale.removeAttribute('data-distill-disp')
+          markedThink.delete(stale)
+        }
+      }
+
+      setPortals(prev => (samePortals(prev, next) ? prev : next))
+    }
+
+    scan()
+    if (typeof MutationObserver !== 'function') return
+    const observer = new MutationObserver(records => {
+      const onlyControls = records.every(record => {
+        const touched = [...record.addedNodes, ...record.removedNodes]
+        return touched.length > 0 && touched.every(isDistillControlNode)
+      })
+      if (!onlyControls) scan()
+    })
+    observer.observe(root, { childList: true, subtree: true })
+    return () => {
+      observer.disconnect()
+      for (const stale of markedThink) {
+        stale.removeAttribute('data-distill-think-inline')
+        stale.removeAttribute('data-distill-disp')
+      }
+    }
+  }, [bindings, nodeStore, rootRef])
+
+  return (
+    <>
+      {portals.map(portal => {
+        const state = portal.disp ?? (portal.turnIncluded ? 'keep' : 'drop')
+        return createPortal(
+          <span className="dsh-distill-row-controls">
+            {portal.isTurnLead ? (
+              <button
+                type="button"
+                className="dsh-distill-pill"
+                data-distill-toggle="turn"
+                data-distill-state={portal.turnIncluded ? 'keep' : 'drop'}
+                aria-pressed={portal.turnIncluded}
+                onClick={event => {
+                  event.stopPropagation()
+                  bindings.onToggleTurn(portal.sourceTurn)
+                }}
+              >
+                {portal.turnIncluded ? <IconCheckOutlineRegular size={11} /> : null}
+                <span>{t('turnShort', { turn: portal.sourceTurn })}</span>
+              </button>
+            ) : null}
+            {portal.itemId !== undefined ? (
+              <button
+                type="button"
+                className="dsh-distill-pill"
+                data-distill-toggle="item"
+                data-distill-item={portal.itemId}
+                data-distill-state={state}
+                aria-pressed={state === 'keep'}
+                aria-label={t('toggleItem')}
+                onClick={event => {
+                  event.stopPropagation()
+                  bindings.onToggleItem(portal.sourceTurn, portal.itemId!)
+                }}
+              >
+                {state === 'keep'
+                  ? <IconCheckOutlineRegular size={11} />
+                  : state === 'fold'
+                    ? <span>{t('foldedBadge')}</span>
+                    : <span className="dsh-distill-dot" aria-hidden="true" />}
+              </button>
+            ) : null}
+          </span>,
+          portal.target,
+          portal.key,
+        )
+      })}
+    </>
+  )
+}
+
 export function NativeDistillConversation({
   sessionId,
   target,
   failure,
+  bindings,
   useSession,
+  useChat,
   renderFactorySlot,
   t,
 }: PropsRuntime<typeof DISTILL_CONVERSATION_SLOT> & PropsRenderFactories & PropsLocale<typeof DISTILL_NS>) {
+  const rootRef = useRef<HTMLDivElement>(null)
   const state = useSession((snapshot: SessionSnapshot) => snapshot.openState)
   if (sessionId !== target || state === 'error') return failure
   if (state !== 'open') {
@@ -174,13 +462,20 @@ export function NativeDistillConversation({
     )
   }
   return (
-    <div className="dsh-distill-native">
+    <div
+      ref={rootRef}
+      className="dsh-distill-native"
+      data-show-omitted={bindings?.showOmitted ? '' : undefined}
+    >
       {renderFactorySlot('conversation.content', {
         variant: 'embedded',
         phase: 'active',
         hero: false,
         onWorkspaceSelected: async () => {},
       }, { slots: { views: Chat }, fallback: failure })}
+      {bindings !== undefined && typeof useChat === 'function' ? (
+        <DistillInlineControls rootRef={rootRef} useChat={useChat} bindings={bindings} t={t} />
+      ) : null}
     </div>
   )
 }
@@ -219,11 +514,6 @@ function makeTurnPrefixSet(count: number): Set<number> {
   const next = new Set<number>()
   for (let turn = 1; turn <= count; turn += 1) next.add(turn)
   return next
-}
-
-function makeInitialExpandedTurns(totalTurns: number, initialTurn: number): Set<number> {
-  if (totalTurns <= 3) return makeTurnPrefixSet(totalTurns)
-  return new Set([initialTurn])
 }
 
 function dropTurnOverrides(
@@ -354,10 +644,9 @@ export function DistillStage({
   const [level, setLevel] = useState<DistillLevel>('summary')
   const [historyMode, setHistoryMode] = useState<DistillHistoryMode>('transcript')
   const [throughTurn, setThroughTurn] = useState(1)
-  const [itemsOpen, setItemsOpen] = useState(false)
+  const [showOmitted, setShowOmitted] = useState(false)
   const [includedTurns, setIncludedTurns] = useState<ReadonlySet<number>>(() => new Set())
   const [itemOverrides, setItemOverrides] = useState<Readonly<Record<string, DistillOverrideDisposition>>>({})
-  const [expandedTurns, setExpandedTurns] = useState<ReadonlySet<number>>(() => new Set())
   const [title, setTitle] = useState('')
   const [titleEdited, setTitleEdited] = useState(false)
   const [turnMenuOpen, setTurnMenuOpen] = useState(false)
@@ -716,9 +1005,9 @@ export function DistillStage({
       setLevel(initialLevel)
       setHistoryMode(next.historyMode)
       setThroughTurn(initialTurn)
+      setShowOmitted(false)
       setIncludedTurns(next.totalTurns > 0 ? makeTurnPrefixSet(initialTurn) : new Set())
       setItemOverrides({})
-      setExpandedTurns(next.totalTurns > 0 ? makeInitialExpandedTurns(next.totalTurns, initialTurn) : new Set())
       setTitle(defaultTitle(next.sourceTitle, initialLevel, t))
       if (entry !== undefined) swapDisplayed(entry, true)
       setPhase('ready')
@@ -746,9 +1035,9 @@ export function DistillStage({
       setPreview(next)
       setHistoryMode(nextMode)
       setThroughTurn(nextTurn)
+      setShowOmitted(false)
       setIncludedTurns(next.totalTurns > 0 ? makeTurnPrefixSet(nextTurn) : new Set())
       setItemOverrides({})
-      setExpandedTurns(next.totalTurns > 0 ? makeInitialExpandedTurns(next.totalTurns, nextTurn) : new Set())
       swapDisplayed(entry, true)
       setSwitchingPreview(false)
     })
@@ -783,7 +1072,7 @@ export function DistillStage({
       }
     }
     const effectiveTurns: number[] = []
-    const itemById = new Map<string, DistillItemPreview>()
+    const itemById = new Map<string, DistillItemMeta>()
     for (const turn of preview.turns) {
       for (const item of turn.items ?? []) itemById.set(item.id, item)
       if (isTurnEffectivelyIncluded(turn, includedTurns, level, itemOverrides)) {
@@ -829,17 +1118,20 @@ export function DistillStage({
     }
   }, [includedTurns, itemOverrides, level, preview, throughTurn])
 
-  // Swap the ephemeral preview Session whenever tier, cutpoint, or manual selection changes.
+  // Mount candidate (all turns, detailed) once while showOmitted is active,
+  // or the exact distilled session when viewing the clean final result.
   useEffect(() => {
     if (phase !== 'ready' || preview === undefined || preview.totalTurns === 0) return
-    if (selectionState.effectiveTurns.length === 0) {
+    if (!showOmitted && selectionState.effectiveTurns.length === 0) {
       updateAbortRef.current?.abort()
       mountedKeyRef.current = undefined
       swapDisplayed(undefined, true)
       setSwitchingPreview(false)
       return
     }
-    const conditionKey = `${historyMode}:${level}:${selectionState.effectiveThroughTurn}:${selectionState.selectionKey}`
+    const conditionKey = showOmitted
+      ? `${historyMode}:candidate`
+      : `${historyMode}:${level}:${selectionState.effectiveThroughTurn}:${selectionState.selectionKey}`
     if (mountedKeyRef.current === conditionKey && displayedRef.current !== undefined) return
     mountedKeyRef.current = undefined
     const { controller, isCurrent } = beginRequest()
@@ -850,16 +1142,26 @@ export function DistillStage({
       method: 'POST',
       headers: { Accept: 'application/json' },
       signal: controller.signal,
-      json: {
-        action: 'update',
-        sessionId: request.sessionId,
-        level,
-        throughTurn: selectionState.effectiveThroughTurn,
-        historyMode,
-        ...(selectionState.selectionPayload === undefined ? {} : { selection: selectionState.selectionPayload }),
-        ...(titleRef.current.trim() === '' ? {} : { title: titleRef.current.trim() }),
-        locale,
-      },
+      json: showOmitted
+        ? {
+          action: 'update',
+          sessionId: request.sessionId,
+          level: 'detailed',
+          throughTurn: preview.totalTurns,
+          historyMode,
+          ...(titleRef.current.trim() === '' ? {} : { title: titleRef.current.trim() }),
+          locale,
+        }
+        : {
+          action: 'update',
+          sessionId: request.sessionId,
+          level,
+          throughTurn: selectionState.effectiveThroughTurn,
+          historyMode,
+          ...(selectionState.selectionPayload === undefined ? {} : { selection: selectionState.selectionPayload }),
+          ...(titleRef.current.trim() === '' ? {} : { title: titleRef.current.trim() }),
+          locale,
+        },
     }).then(async response => {
       const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewSessionResponse> & { error?: string } | undefined
       if (!isCurrent()) {
@@ -897,6 +1199,7 @@ export function DistillStage({
     preview,
     request.sessionId,
     selectionState,
+    showOmitted,
     showSubmitError,
     swapDisplayed,
     t,
@@ -937,14 +1240,14 @@ export function DistillStage({
         const disp = effectiveItemDisposition(item, level, selectionState.activeOverrides)
         if (disp === 'keep') {
           turnTokens += item.tokens
-          if (item.kind === 'tool') {
+          if (item.id.includes(':tool:')) {
             keptTools += 1
-            if (item.tone === 'problem') keptProblems += 1
+            if (item.problem === true) keptProblems += 1
           }
         } else if (disp === 'fold') {
           foldedCount += 1
-          if (item.kind === 'tool') foldedTools += 1
-        } else if (item.kind === 'tool') {
+          if (item.id.includes(':tool:')) foldedTools += 1
+        } else if (item.id.includes(':tool:')) {
           droppedTools += 1
         }
       }
@@ -957,34 +1260,30 @@ export function DistillStage({
     return { sourceTokens, afterTokens, savedPct, keptTools, foldedTools, droppedTools, keptProblems }
   }, [level, preview, selectionState])
 
-  const handleToggleTurn = (turn: DistillTurnPreview): void => {
+  const handleToggleTurn = useCallback((sourceTurn: number): void => {
     if (creatingRef.current || preview === undefined) return
     const nextIncluded = new Set(includedTurns)
-    const isCurrentlyIncluded = selectionState.effectiveTurnSet.has(turn.turn)
-    if (isCurrentlyIncluded) {
-      nextIncluded.delete(turn.turn)
-    } else {
-      nextIncluded.add(turn.turn)
-    }
-    const nextOverrides = dropTurnOverrides(itemOverrides, turn.turn, 'drop')
+    if (selectionState.effectiveTurnSet.has(sourceTurn)) nextIncluded.delete(sourceTurn)
+    else nextIncluded.add(sourceTurn)
     setIncludedTurns(nextIncluded)
-    setItemOverrides(nextOverrides)
+    setItemOverrides(dropTurnOverrides(itemOverrides, sourceTurn, 'drop'))
     const prefix = contiguousPrefixLength(nextIncluded, preview.totalTurns)
     if (prefix !== undefined) setThroughTurn(prefix)
-  }
+  }, [includedTurns, itemOverrides, preview, selectionState.effectiveTurnSet])
 
-  const handleToggleItem = (turn: DistillTurnPreview, item: DistillItemPreview): void => {
+  const handleToggleItem = useCallback((sourceTurn: number, itemId: string): void => {
     if (creatingRef.current || preview === undefined) return
-    const items = turn.items ?? []
-    const isCurrentlyIncluded = selectionState.effectiveTurnSet.has(turn.turn)
-    if (!isCurrentlyIncluded) {
+    const turn = preview.turns.find(entry => entry.turn === sourceTurn)
+    const items = turn?.items ?? []
+    const item = items.find(entry => entry.id === itemId)
+    if (turn === undefined || item === undefined) return
+    if (!selectionState.effectiveTurnSet.has(sourceTurn)) {
       const nextIncluded = new Set(includedTurns)
-      nextIncluded.add(turn.turn)
-      const nextOverrides = dropTurnOverrides(itemOverrides, turn.turn)
+      nextIncluded.add(sourceTurn)
+      const nextOverrides = dropTurnOverrides(itemOverrides, sourceTurn)
       if (item.defaults[level] !== 'keep') nextOverrides[item.id] = 'keep'
       for (const sibling of items) {
-        if (sibling.id === item.id) continue
-        if (sibling.defaults[level] !== 'drop') nextOverrides[sibling.id] = 'drop'
+        if (sibling.id !== item.id && sibling.defaults[level] !== 'drop') nextOverrides[sibling.id] = 'drop'
       }
       setIncludedTurns(nextIncluded)
       setItemOverrides(nextOverrides)
@@ -1003,52 +1302,41 @@ export function DistillStage({
     const anyLeft = items.some(entry => effectiveItemDisposition(entry, level, nextOverrides) !== 'drop')
     if (!anyLeft) {
       const nextIncluded = new Set(includedTurns)
-      nextIncluded.delete(turn.turn)
+      nextIncluded.delete(sourceTurn)
       setIncludedTurns(nextIncluded)
-      setItemOverrides(dropTurnOverrides(nextOverrides, turn.turn, 'drop'))
+      setItemOverrides(dropTurnOverrides(nextOverrides, sourceTurn, 'drop'))
       return
     }
     setItemOverrides(nextOverrides)
-  }
+  }, [includedTurns, itemOverrides, level, preview, selectionState.effectiveTurnSet])
 
-  const handleToggleExpand = (turnNumber: number): void => {
-    setExpandedTurns(prev => {
-      const next = new Set(prev)
-      if (next.has(turnNumber)) next.delete(turnNumber)
-      else next.add(turnNumber)
-      return next
-    })
-  }
-
-  const handleToggleExpandAll = (): void => {
-    if (preview === undefined) return
-    const expandable = preview.turns.filter(turn => (turn.items?.length ?? 0) > 0).map(turn => turn.turn)
-    const allExpanded = expandable.length > 0 && expandable.every(turn => expandedTurns.has(turn))
-    setExpandedTurns(allExpanded ? new Set() : new Set(expandable))
-  }
-
-  const handleSelectAllTurns = (): void => {
-    if (creatingRef.current || preview === undefined) return
-    let nextOverrides: Record<string, DistillOverrideDisposition> = { ...itemOverrides }
-    for (const turn of preview.turns) {
-      nextOverrides = dropTurnOverrides(nextOverrides, turn.turn, 'drop')
-    }
-    setThroughTurn(preview.totalTurns)
-    setIncludedTurns(makeTurnPrefixSet(preview.totalTurns))
-    setItemOverrides(nextOverrides)
-  }
-
-  const handleClearAllTurns = (): void => {
-    if (creatingRef.current) return
-    setIncludedTurns(new Set())
-  }
-
-  const handleResetSelection = (): void => {
+  const handleResetSelection = useCallback((): void => {
     if (creatingRef.current || preview === undefined) return
     setThroughTurn(defaultCutTurn)
     setIncludedTurns(makeTurnPrefixSet(defaultCutTurn))
     setItemOverrides({})
-  }
+  }, [defaultCutTurn, preview])
+
+  const inlineBindings = useMemo<DistillInlineBindings | undefined>(() => {
+    if (preview === undefined || preview.totalTurns === 0) return undefined
+    const turnByNumber = new Map(preview.turns.map(turn => [turn.turn, turn]))
+    const previewTurns = showOmitted
+      ? preview.turns.map(turn => turn.turn)
+      : selectionState.effectiveTurns
+    return {
+      showOmitted,
+      previewTurns,
+      isTurnIncluded: sourceTurn => selectionState.effectiveTurnSet.has(sourceTurn),
+      itemDisposition: (sourceTurn, itemId) => {
+        const item = turnByNumber.get(sourceTurn)?.items?.find(entry => entry.id === itemId)
+        return item === undefined ? undefined : effectiveItemDisposition(item, level, itemOverrides)
+      },
+      resolveNodeItemId: (sourceTurn, flowKind, groupPart, node) =>
+        resolveDistillNodeTargets(turnByNumber.get(sourceTurn), flowKind, groupPart, node),
+      onToggleTurn: handleToggleTurn,
+      onToggleItem: handleToggleItem,
+    }
+  }, [handleToggleItem, handleToggleTurn, itemOverrides, level, preview, selectionState, showOmitted])
 
   const scaleOrigin = useMemo(
     () => computeScaleOrigin(stageRect, request.originRect),
@@ -1190,217 +1478,194 @@ export function DistillStage({
         </div>
       </header>
 
-      <div className="dsh-distill-body">
-        {itemsOpen && phase === 'ready' && preview !== undefined && preview.totalTurns > 0 ? (
-          <>
-            <div
-              className="dsh-distill-outline-scrim"
-              aria-hidden="true"
-              onClick={() => setItemsOpen(false)}
-            />
-            <DistillOutlinePanel
-              preview={preview}
-              level={level}
-              includedTurns={includedTurns}
-              effectiveTurnSet={selectionState.effectiveTurnSet}
-              itemOverrides={itemOverrides}
-              expandedTurns={expandedTurns}
-              hasManualChanges={selectionState.manualChangeCount > 0 || throughTurn !== defaultCutTurn}
-              disabled={creating}
-              t={t}
-              onToggleTurn={handleToggleTurn}
-              onToggleItem={handleToggleItem}
-              onToggleExpand={handleToggleExpand}
-              onToggleExpandAll={handleToggleExpandAll}
-              onSelectAll={handleSelectAllTurns}
-              onClearAll={handleClearAllTurns}
-              onReset={handleResetSelection}
-              onClose={() => setItemsOpen(false)}
-            />
-          </>
-        ) : null}
+      <div className="dsh-distill-transcript" data-distill-preview="">
+        {phase === 'loading' ? (
+          <div className="dsh-distill-note" role="status">
+            <StateDot state="ongoing" />
+            <span>{t('loading')}</span>
+          </div>
+        ) : phase === 'error' ? (
+          failureView
+        ) : preview === undefined || preview.totalTurns === 0 ? (
+          <div className="dsh-distill-empty" role="status">
+            <p>{t('emptyTurns')}</p>
+            <p className="dsh-distill-muted">{t('noTurnsHint')}</p>
+          </div>
+        ) : !showOmitted && selectionState.effectiveTurns.length === 0 ? (
+          <div className="dsh-distill-empty" role="status" data-distill-empty-selection="">
+            <p>{t('emptySelection')}</p>
+            <div className="dsh-distill-empty-actions">
+              <Button size="sm" variant="outline" disabled={creating} onClick={() => setShowOmitted(true)}>
+                {t('showOmitted')}
+              </Button>
+              <Button size="sm" variant="outline" disabled={creating} onClick={handleResetSelection}>
+                {t('resetSelection')}
+              </Button>
+            </div>
+          </div>
+        ) : displayed === undefined ? (
+          <div className="dsh-distill-note" role="status">
+            <StateDot state="ongoing" />
+            <span>{t('loading')}</span>
+          </div>
+        ) : (
+          <SessionProvider key={displayed.id} session={displayed.reference} empty={() => failureView}>
+            {renderSlot(
+              DISTILL_CONVERSATION_SLOT,
+              { target: displayed.id, failure: failureView, ...(inlineBindings === undefined ? {} : { bindings: inlineBindings }) },
+              { fallback: failureView },
+            )}
+          </SessionProvider>
+        )}
+      </div>
 
-        <div className="dsh-distill-main-col">
-          <div className="dsh-distill-transcript" data-distill-preview="">
-            {phase === 'loading' ? (
-              <div className="dsh-distill-note" role="status">
-                <StateDot state="ongoing" />
-                <span>{t('loading')}</span>
-              </div>
-            ) : phase === 'error' ? (
-              failureView
-            ) : preview === undefined || preview.totalTurns === 0 ? (
-              <div className="dsh-distill-empty" role="status">
-                <p>{t('emptyTurns')}</p>
-                <p className="dsh-distill-muted">{t('noTurnsHint')}</p>
-              </div>
-            ) : selectionState.effectiveTurns.length === 0 ? (
-              <div className="dsh-distill-empty" role="status" data-distill-empty-selection="">
-                <p>{t('emptySelection')}</p>
-                <p className="dsh-distill-muted">{t('emptySelectionHint')}</p>
+      <div className="dsh-distill-dock-seat">
+        <div ref={dockCardRef} className="dsh-distill-dock-card" data-distill-dock="">
+          {submitError !== undefined ? (
+            <Toast
+              key={submitError.seq}
+              text={submitError.text}
+              icon={<IconWarningOutlineRegular />}
+              anchor={dockCardRef.current}
+              holdMs={6000}
+              onDone={() => {
+                setSubmitError(current => (current?.seq === submitError.seq ? undefined : current))
+              }}
+            />
+          ) : null}
+          <div className="dsh-distill-dock-controls">
+            <div className="dsh-distill-dock-left">
+              <SegmentedControl
+                id="dsh-distill-tier"
+                label={t('tierLabel')}
+                value={level}
+                options={tierOptions}
+                disabled={phase !== 'ready' || preview === undefined || preview.totalTurns === 0 || creating}
+                onChange={next => setLevel(next)}
+              />
+              {preview !== undefined && preview.totalTurns > 0 ? (
+                <Menu
+                  open={turnMenuOpen}
+                  onClose={() => setTurnMenuOpen(false)}
+                  side="top"
+                  portal
+                  autoFocus
+                  maxVisibleRows={8}
+                  align="start"
+                  selectedId={selectionState.isDefaultPrefix && selectionState.effectiveTurns.length > 0 ? String(throughTurn) : undefined}
+                  items={preview.turns.map(turn => ({
+                    id: String(turn.turn),
+                    label: `${t('cutpointOption', { turn: turn.turn, total: preview.totalTurns })} · ${turn.promptExcerpt}`,
+                  }))}
+                  onSelect={id => {
+                    setTurnMenuOpen(false)
+                    const parsed = Number(id)
+                    if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= preview.totalTurns) {
+                      setThroughTurn(parsed)
+                      setIncludedTurns(makeTurnPrefixSet(parsed))
+                    }
+                  }}
+                  anchor={(
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={creating}
+                      aria-haspopup="menu"
+                      aria-expanded={turnMenuOpen}
+                      data-distill-cutpoint=""
+                      onClick={() => setTurnMenuOpen(open => !open)}
+                    >
+                      <span>
+                        {selectionState.isDefaultPrefix && selectionState.effectiveTurns.length > 0
+                          ? t('cutpointOption', { turn: throughTurn, total: preview.totalTurns })
+                          : t('cutpointCustom', { turns: selectionState.effectiveTurns.length, total: preview.totalTurns })}
+                      </span>
+                      <IconChevronDownOutlineRegular size={12} />
+                    </Button>
+                  )}
+                />
+              ) : null}
+              {preview !== undefined && preview.totalTurns > 0 ? (
                 <Button
-                  size="sm"
                   variant="outline"
+                  size="sm"
+                  disabled={creating || phase !== 'ready'}
+                  aria-pressed={showOmitted}
+                  data-distill-show-omitted=""
+                  data-active={showOmitted ? '' : undefined}
+                  onClick={() => setShowOmitted(open => !open)}
+                >
+                  <IconEyeOutlineRegular size={14} />
+                  <span>{t('showOmitted')}</span>
+                </Button>
+              ) : null}
+              {preview !== undefined && preview.totalTurns > 0 && (selectionState.manualChangeCount > 0 || throughTurn !== defaultCutTurn) ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
                   disabled={creating}
+                  data-distill-reset=""
                   onClick={handleResetSelection}
                 >
                   {t('resetSelection')}
                 </Button>
-              </div>
-            ) : displayed === undefined ? (
-              <div className="dsh-distill-note" role="status">
-                <StateDot state="ongoing" />
-                <span>{t('loading')}</span>
-              </div>
-            ) : (
-              <SessionProvider key={displayed.id} session={displayed.reference} empty={() => failureView}>
-                {renderSlot(DISTILL_CONVERSATION_SLOT, { target: displayed.id, failure: failureView }, { fallback: failureView })}
-              </SessionProvider>
-            )}
-          </div>
-
-          <div className="dsh-distill-dock-seat">
-            <div ref={dockCardRef} className="dsh-distill-dock-card" data-distill-dock="">
-              {submitError !== undefined ? (
-                <Toast
-                  key={submitError.seq}
-                  text={submitError.text}
-                  icon={<IconWarningOutlineRegular />}
-                  anchor={dockCardRef.current}
-                  holdMs={6000}
-                  onDone={() => {
-                    setSubmitError(current => (current?.seq === submitError.seq ? undefined : current))
-                  }}
-                />
               ) : null}
-              <div className="dsh-distill-dock-controls">
-                <div className="dsh-distill-dock-left">
-                  <SegmentedControl
-                    id="dsh-distill-tier"
-                    label={t('tierLabel')}
-                    value={level}
-                    options={tierOptions}
-                    disabled={phase !== 'ready' || preview === undefined || preview.totalTurns === 0 || creating}
-                    onChange={next => setLevel(next)}
-                  />
-                  {preview !== undefined && preview.totalTurns > 0 ? (
-                    <Menu
-                      open={turnMenuOpen}
-                      onClose={() => setTurnMenuOpen(false)}
-                      side="top"
-                      portal
-                      autoFocus
-                      maxVisibleRows={8}
-                      align="start"
-                      selectedId={selectionState.isDefaultPrefix && selectionState.effectiveTurns.length > 0 ? String(throughTurn) : undefined}
-                      items={preview.turns.map(turn => ({
-                        id: String(turn.turn),
-                        label: `${t('cutpointOption', { turn: turn.turn, total: preview.totalTurns })} · ${turn.promptExcerpt}`,
-                      }))}
-                      onSelect={id => {
-                        setTurnMenuOpen(false)
-                        const parsed = Number(id)
-                        if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= preview.totalTurns) {
-                          setThroughTurn(parsed)
-                          setIncludedTurns(makeTurnPrefixSet(parsed))
-                        }
+              {preview?.hasCompaction === true ? (
+                <Tooltip label={t('useCompactedHistoryTooltip')} side="top">
+                  <span className="dsh-distill-compaction-option" data-distill-compaction-option="">
+                    <Checkbox
+                      checked={historyMode === 'compacted'}
+                      disabled={creating || switchingPreview}
+                      label={t('useCompactedHistory')}
+                      onChange={checked => {
+                        handleHistoryModeChange(checked ? 'compacted' : 'transcript')
                       }}
-                      anchor={(
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={creating}
-                          aria-haspopup="menu"
-                          aria-expanded={turnMenuOpen}
-                          data-distill-cutpoint=""
-                          onClick={() => setTurnMenuOpen(open => !open)}
-                        >
-                          <span>
-                            {selectionState.isDefaultPrefix && selectionState.effectiveTurns.length > 0
-                              ? t('cutpointOption', { turn: throughTurn, total: preview.totalTurns })
-                              : t('cutpointCustom', { turns: selectionState.effectiveTurns.length, total: preview.totalTurns })}
-                          </span>
-                          <IconChevronDownOutlineRegular size={12} />
-                        </Button>
-                      )}
                     />
-                  ) : null}
-                  {preview !== undefined && preview.totalTurns > 0 ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={creating || phase !== 'ready'}
-                      aria-expanded={itemsOpen}
-                      data-distill-items-toggle=""
-                      data-active={itemsOpen ? '' : undefined}
-                      onClick={() => setItemsOpen(open => !open)}
-                    >
-                      <IconChecklistOutlineRegular size={14} />
-                      <span>
-                        {selectionState.manualChangeCount > 0
-                          ? t('selectItemsModified', { count: selectionState.manualChangeCount })
-                          : t('selectItems')}
-                      </span>
-                    </Button>
-                  ) : null}
-                  {preview?.hasCompaction === true ? (
-                    <Tooltip label={t('useCompactedHistoryTooltip')} side="top">
-                      <span className="dsh-distill-compaction-option" data-distill-compaction-option="">
-                        <Checkbox
-                          checked={historyMode === 'compacted'}
-                          disabled={creating || switchingPreview}
-                          label={t('useCompactedHistory')}
-                          onChange={checked => {
-                            handleHistoryModeChange(checked ? 'compacted' : 'transcript')
-                          }}
-                        />
-                      </span>
-                    </Tooltip>
-                  ) : null}
-                </div>
-                <div className="dsh-distill-dock-actions">
-                  <Button variant="outline" size="sm" disabled={creating} onClick={requestClose}>
-                    {t('cancel')}
-                  </Button>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    data-distill-confirm=""
-                    disabled={!canCreate}
-                    onClick={() => { void handleConfirm() }}
-                  >
-                    {creating ? t('creating') : t('create')}
-                  </Button>
-                </div>
-              </div>
-
-              {preview !== undefined && preview.totalTurns > 0 ? (
-                <div className="dsh-distill-dock-meta">
-                  <div className="dsh-distill-stats" data-distill-stats="" data-distill-tier={level}>
-                    <span className="dsh-distill-stat-primary">
-                      {t('statsTokens', { after: stats.afterTokens, before: stats.sourceTokens })}
-                    </span>
-                    <Tag tone={stats.savedPct > 0 ? 'info' : 'neutral'}>
-                      {t('statsSaved', { percent: stats.savedPct })}
-                    </Tag>
-                    <span className="dsh-distill-stat-muted">
-                      {t('statsTools', { kept: stats.keptTools, folded: stats.foldedTools, dropped: stats.droppedTools })}
-                    </span>
-                    {stats.keptProblems > 0 ? (
-                      <span className="dsh-distill-stat-warn">
-                        {t('statsProblems', { count: stats.keptProblems })}
-                      </span>
-                    ) : null}
-                  </div>
-                  <span className="dsh-distill-tier-desc">{t(TIER_TEXT_KEYS[level].desc)}</span>
-                </div>
-              ) : (
-                <div className="dsh-distill-dock-meta">
-                  <span className="dsh-distill-tier-desc">{t('sourceNote')}</span>
-                </div>
-              )}
+                  </span>
+                </Tooltip>
+              ) : null}
+            </div>
+            <div className="dsh-distill-dock-actions">
+              <Button variant="outline" size="sm" disabled={creating} onClick={requestClose}>
+                {t('cancel')}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                data-distill-confirm=""
+                disabled={!canCreate}
+                onClick={() => { void handleConfirm() }}
+              >
+                {creating ? t('creating') : t('create')}
+              </Button>
             </div>
           </div>
+
+          {preview !== undefined && preview.totalTurns > 0 ? (
+            <div className="dsh-distill-dock-meta">
+              <div className="dsh-distill-stats" data-distill-stats="" data-distill-tier={level}>
+                <span className="dsh-distill-stat-primary">
+                  {t('statsTokens', { after: stats.afterTokens, before: stats.sourceTokens })}
+                </span>
+                <Tag tone={stats.savedPct > 0 ? 'info' : 'neutral'}>
+                  {t('statsSaved', { percent: stats.savedPct })}
+                </Tag>
+                <span className="dsh-distill-stat-muted">
+                  {t('statsTools', { kept: stats.keptTools, folded: stats.foldedTools, dropped: stats.droppedTools })}
+                </span>
+                {stats.keptProblems > 0 ? (
+                  <span className="dsh-distill-stat-warn">
+                    {t('statsProblems', { count: stats.keptProblems })}
+                  </span>
+                ) : null}
+              </div>
+              <span className="dsh-distill-tier-desc">{t(TIER_TEXT_KEYS[level].desc)}</span>
+            </div>
+          ) : (
+            <div className="dsh-distill-dock-meta">
+              <span className="dsh-distill-tier-desc">{t('sourceNote')}</span>
+            </div>
+          )}
         </div>
       </div>
     </section>

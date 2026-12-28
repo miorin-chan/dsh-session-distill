@@ -1270,7 +1270,6 @@ test('analyzeSessionForDistill exposes chronological item catalogs without ephem
   const preview = analyzeSessionForDistill(events, { sessionId: 's-items', cwd: '/repo', locale: 'en' })
   const items = preview.turns[0]!.items
   assert.ok(items)
-  assert.equal(items.some(item => item.label.includes('SNAPSHOT_NOISE')), false)
   assert.deepEqual(items.map(item => item.id), [
     't1:in:1',
     't1:in:2',
@@ -1285,9 +1284,19 @@ test('analyzeSessionForDistill exposes chronological item catalogs without ephem
   assert.deepEqual(items[1]!.defaults, { outline: 'drop', summary: 'drop', detailed: 'keep' })
   assert.deepEqual(items[2]!.defaults, { outline: 'drop', summary: 'drop', detailed: 'keep' })
   assert.deepEqual(items[4]!.defaults, { outline: 'drop', summary: 'fold', detailed: 'keep' })
+  assert.equal(items[4]!.ref, 'c-read')
   assert.deepEqual(items[5]!.defaults, { outline: 'drop', summary: 'keep', detailed: 'keep' })
+  assert.equal(items[5]!.problem, true)
+  assert.equal(items[5]!.ref, 'c-fail')
   assert.deepEqual(items[6]!.defaults, { outline: 'keep', summary: 'keep', detailed: 'keep' })
-  assert.equal(items[7]!.kind === 'assistant' && items[7]!.closing, true)
+  assert.equal(items[6]!.ref, 'c-ask')
+  assert.equal(items[7]!.ref, 'a1-final')
+  assert.equal('label' in items[0]!, false)
+
+  const built = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 1, title: 'IDs', locale: 'en' })
+  assertV4Tuples(built.tuples)
+  const userIds = built.tuples.filter(([t]) => t === 'user/message').map(([, d]) => d.id)
+  assert.deepEqual(userIds, ['t1:in:1'])
 })
 
 test('non-contiguous turn selection renumbers V4 turns densely and carries goal/change without leaking past last selected turn', () => {
