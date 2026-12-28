@@ -7,7 +7,7 @@ import {
   DSH_LOCALES,
   loadClientBundle,
 } from '@miorin/dsh-plugin-test-kit'
-import { createCommandTest } from '../fixtures/command-test.mts'
+import { createCommandTest } from '@miorin/dsh-plugin-test-kit/command-test'
 import { formatDistillPreviewSessionId } from '../lib/distill-protocol.js'
 
 const root = new URL('../', import.meta.url)
