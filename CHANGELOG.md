@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2 — 2026-12-28
+
+- Use the shared HTTP bridge to preview distilled conversations and create sessions.
+- Minify the client bundle and generate a source map for debugging.
+
 ## 0.1.1
 
 - Support the DSH 0.4.0 release line.
