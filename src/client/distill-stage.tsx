@@ -22,7 +22,8 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
-import { createPortal } from 'react-dom'
+import { prefersReducedMotion } from '@miorin/dsh-client-micro-ui/media'
+import { createPortal } from '@miorin/dsh-client-micro-ui/portal'
 import type { ISessions, SessionReference, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { UseChat } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ConversationViewsProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -546,11 +547,6 @@ function serializeSelection(selection: DistillSelection | undefined): string {
       .map(([id, disp]) => `${id}=${disp}`)
       .join(',')
   return `${turnsPart}|${itemsPart}`
-}
-
-function prefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
 function readMainUserWidth(): string | undefined {

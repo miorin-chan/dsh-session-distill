@@ -24,6 +24,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { mountPluginStyle } from '@miorin/dsh-client-micro-ui/style'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { registerDistillCommand } from './commands.js'
 import { DISTILL_NATIVE_SELECTOR, distillGuard } from './controls.js'
@@ -541,14 +542,12 @@ export function apply(ctx: Context): void {
   }
 
   ctx.effect(() => {
-    if (typeof document === 'undefined' || !document.head) return () => {}
-    const style = document.createElement('style')
-    style.dataset.dshSessionDistill = 'true'
-    style.textContent = DISTILL_STYLES
-    document.head.appendChild(style)
+    const unmountStyle = mountPluginStyle('dsh-session-distill', DISTILL_STYLES, {
+      attributes: { 'data-dsh-session-distill': 'true' },
+    })
     return () => {
       controller.close()
-      style.remove()
+      unmountStyle()
     }
   }, 'dsh-session-distill: styles')
 

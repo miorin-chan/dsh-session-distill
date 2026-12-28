@@ -74,6 +74,9 @@ importers:
       '@deepseek-ai/dsh-session-query':
         specifier: 0.4.0-rc.1
         version: 0.4.0-rc.1(ab1de45db7dac7e9929e390467618032)
+      '@miorin/dsh-client-micro-ui':
+        specifier: link:../../packages/dsh-client-micro-ui
+        version: link:../../packages/dsh-client-micro-ui
       '@miorin/dsh-http-bridge':
         specifier: 0.1.0
         version: 0.1.0
