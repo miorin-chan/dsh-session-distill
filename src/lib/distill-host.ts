@@ -43,7 +43,6 @@ export { DISTILL_CREATE_PATH, DISTILL_PREVIEW_PATH, DISTILL_PREVIEW_SESSION_PATH
 
 const NO_STORE = { 'Cache-Control': 'private, no-store' } as const
 const MAX_ACTIVE_PREVIEWS = 8
-const PRIMARY_POOL_SLOTS = 8
 const MAX_POOL_SLOT = 0xFFFF
 
 export interface DistilledSeedEvent {
@@ -222,17 +221,13 @@ function createPreviewSessionPool(deps: DistillHostDeps) {
   }
 
   const allocateSlotId = (): string => {
-    for (let offset = 0; offset < PRIMARY_POOL_SLOTS; offset += 1) {
-      const slot = ((cursor + offset) % PRIMARY_POOL_SLOTS) + 1
+    for (let offset = 0; offset < MAX_POOL_SLOT; offset += 1) {
+      const slot = ((cursor + offset) % MAX_POOL_SLOT) + 1
       const id = formatDistillPreviewSessionId(slot)
       if (!active.has(id) && deps.sessions.get?.(id) === undefined) {
-        cursor = (cursor + offset + 1) % PRIMARY_POOL_SLOTS
+        cursor = (cursor + offset + 1) % MAX_POOL_SLOT
         return id
       }
-    }
-    for (let slot = PRIMARY_POOL_SLOTS + 1; slot <= MAX_POOL_SLOT; slot += 1) {
-      const id = formatDistillPreviewSessionId(slot)
-      if (!active.has(id) && deps.sessions.get?.(id) === undefined) return id
     }
     throw new Error('No free distill preview session slot available')
   }

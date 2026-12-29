@@ -36,6 +36,8 @@ const EPHEMERAL_SNAPSHOT_KINDS = new Set([
   'time-context',
   'tmux-context',
   'todo-reminder',
+  'latest-reminder',
+  'tool-registry',
 ])
 const NOTICE_KINDS = new Set([
   'model-selection',
@@ -44,6 +46,12 @@ const NOTICE_KINDS = new Set([
   'cua-activity',
   'cua-held-inputs',
   'cua-inputs-released',
+  'ptc-mode',
+  'working-directory',
+  'action-cards',
+  'tool-goal',
+  'tool-jobs',
+  'acp-permission',
 ])
 const CORE_KINDS = new Set([
   'user',
@@ -388,44 +396,145 @@ const textOfBlocks = (blocks: readonly Record<string, unknown>[]): string =>
     .join('\n')
     .trim()
 
+function basenameOfPath(raw: string): string {
+  const clean = raw.replace(/[\\/]+$/, '')
+  const parts = clean.split(/[\\/]/)
+  return parts[parts.length - 1] || raw
+}
+
+function firstNonEmptyString(record: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = record[key]
+    if (typeof value === 'string' && value.trim() !== '') return value.trim()
+  }
+  return undefined
+}
+
+function extractApplyPatchLabel(patchText: string): string | undefined {
+  const seen = new Set<string>()
+  const files: string[] = []
+  for (const match of patchText.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)) {
+    const target = match[1]?.trim()
+    if (!target) continue
+    const base = basenameOfPath(target)
+    if (!seen.has(base)) {
+      seen.add(base)
+      files.push(base)
+    }
+  }
+  if (files.length === 0) return undefined
+  return files.length === 1 ? `apply_patch ${files[0]}` : `apply_patch ${files[0]} (+${files.length - 1})`
+}
+
 function toolLabelOf(name: string, argsRaw: string): string {
   try {
     const parsed: unknown = JSON.parse(argsRaw)
     if (isRecord(parsed)) {
-      if ((name === 'read' || name === 'edit' || name === 'write') && typeof parsed.file_path === 'string') {
-        const clean = parsed.file_path.replace(/[\\/]+$/, '')
-        const parts = clean.split(/[\\/]/)
-        return `${name} ${parts[parts.length - 1] || parsed.file_path}`
+      if (name === 'read' || name === 'edit' || name === 'write' || name === 'read_image') {
+        const filePath = firstNonEmptyString(parsed, ['file_path', 'path'])
+        if (filePath !== undefined) return `${name} ${basenameOfPath(filePath)}`
       }
-      if (name === 'bash') {
-        const desc = typeof parsed.description === 'string' && parsed.description.trim() !== ''
-          ? parsed.description.trim()
-          : typeof parsed.command === 'string'
-            ? parsed.command.trim()
-            : ''
-        if (desc !== '') return `bash ${singleLineExcerpt(desc, 48)}`
+      if (name === 'str_replace_editor') {
+        const filePath = firstNonEmptyString(parsed, ['path'])
+        if (filePath !== undefined) return `${name} ${basenameOfPath(filePath)}`
       }
-      if (name === 'grep' && typeof parsed.pattern === 'string') {
-        return `grep ${singleLineExcerpt(parsed.pattern, 40)}`
+      if (name === 'apply_patch' && typeof parsed.input === 'string') {
+        const patchLabel = extractApplyPatchLabel(parsed.input)
+        if (patchLabel !== undefined) return patchLabel
       }
-      if (typeof parsed.title === 'string' && parsed.title.trim() !== '') {
-        return singleLineExcerpt(parsed.title, 48)
+      if (name === 'bash' || name === 'pwsh' || name === 'exec_command') {
+        const desc = firstNonEmptyString(parsed, ['description', 'command', 'cmd'])
+        if (desc !== undefined) return `${name} ${singleLineExcerpt(desc, 40)}`
       }
+      if ((name === 'grep' || name === 'glob') && typeof parsed.pattern === 'string' && parsed.pattern.trim() !== '') {
+        return `${name} ${singleLineExcerpt(parsed.pattern, 36)}`
+      }
+      if (name === 'web_fetch') {
+        const urlRaw = firstNonEmptyString(parsed, ['url', 'uri'])
+        if (urlRaw !== undefined) {
+          try {
+            const u = new URL(urlRaw)
+            const segs = u.pathname.split('/').filter(Boolean)
+            const lastSeg = segs.at(-1)
+            const suffix = lastSeg !== undefined && lastSeg.length <= 20 ? `/${lastSeg}` : ''
+            return `web_fetch ${singleLineExcerpt(`${u.hostname}${suffix}`, 40)}`
+          } catch {
+            return `web_fetch ${singleLineExcerpt(urlRaw, 40)}`
+          }
+        }
+      }
+      if (name === 'web_search') {
+        const query = firstNonEmptyString(parsed, ['query'])
+          ?? (Array.isArray(parsed.queries) ? parsed.queries.find((q): q is string => typeof q === 'string' && q.trim() !== '')?.trim() : undefined)
+        if (query !== undefined) return `web_search ${singleLineExcerpt(query, 36)}`
+      }
+      if (name.startsWith('subagent')) {
+        const detail = firstNonEmptyString(parsed, ['description', 'objective', 'task', 'role', 'prompt'])
+        if (detail !== undefined) return `${name} ${singleLineExcerpt(detail, 36)}`
+      }
+      if (name === 'run_code' || name === 'cua_run_code') {
+        const desc = firstNonEmptyString(parsed, ['description'])
+        if (desc !== undefined) return `${name} ${singleLineExcerpt(desc, 36)}`
+      }
+      if (name === 'present' && Array.isArray(parsed.files) && isRecord(parsed.files[0])) {
+        const filePath = firstNonEmptyString(parsed.files[0], ['path'])
+        const target = filePath !== undefined
+          ? basenameOfPath(filePath)
+          : firstNonEmptyString(parsed.files[0], ['title'])
+        if (target !== undefined) return `present ${singleLineExcerpt(target, 32)}`
+      }
+      const generic = firstNonEmptyString(parsed, [
+        'description',
+        'title',
+        'objective',
+        'task',
+        'action',
+        'query',
+        'pattern',
+        'file_path',
+        'path',
+        'target',
+      ])
+      if (generic !== undefined) return `${name} ${singleLineExcerpt(generic, 32)}`
     }
   } catch {
-    // Non-JSON arguments fall back to tool name.
+    if (name === 'apply_patch') {
+      const patchLabel = extractApplyPatchLabel(argsRaw)
+      if (patchLabel !== undefined) return patchLabel
+    }
   }
   return name
 }
 
-function formatFoldedDigest(tools: readonly ExtractedTool[], locale: string | undefined): string {
-  const labels = tools.slice(0, 6).map(tool => tool.label)
-  if (isZh(locale)) {
-    const extra = tools.length > 6 ? ` 等共 ${tools.length} 项` : ''
-    return `[已折叠 ${tools.length} 个常规工具：${labels.join('、')}${extra}]`
+function formatCodeChip(text: string): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  let maxRun = 0
+  for (const match of clean.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length
   }
-  const extra = tools.length > 6 ? ` (+${tools.length - 6} more)` : ''
-  return `[Folded ${tools.length} routine tool${tools.length === 1 ? '' : 's'}: ${labels.join(', ')}${extra}]`
+  const fence = '`'.repeat(maxRun + 1)
+  return clean.startsWith('`') || clean.endsWith('`')
+    ? `${fence} ${clean} ${fence}`
+    : `${fence}${clean}${fence}`
+}
+
+function formatFoldedDigest(tools: readonly ExtractedTool[], locale: string | undefined): string {
+  const grouped = new Map<string, number>()
+  for (const tool of tools) {
+    grouped.set(tool.label, (grouped.get(tool.label) ?? 0) + 1)
+  }
+  const visible = [...grouped.entries()].slice(0, 6)
+  const shownCount = visible.reduce((sum, [, count]) => sum + count, 0)
+  const remainingCount = tools.length - shownCount
+  const chips = visible.map(([label, count]) => (
+    count > 1 ? `${formatCodeChip(label)} ×${count}` : formatCodeChip(label)
+  ))
+  if (isZh(locale)) {
+    const extra = remainingCount > 0 ? ` 等共 ${tools.length} 项` : ''
+    return `> 已折叠 ${tools.length} 个常规工具：${chips.join('、')}${extra}`
+  }
+  const extra = remainingCount > 0 ? ` (+${remainingCount} more)` : ''
+  return `> Folded ${tools.length} routine tool${tools.length === 1 ? '' : 's'}: ${chips.join(', ')}${extra}`
 }
 
 const formatNoReplyNote = (reasonLabel: string, locale: string | undefined): string =>
@@ -470,6 +579,9 @@ function classifyInputSource(
   if (form === 'catalog' || kind === 'skill-catalog') return 'ephemeral-env'
   if (kind === 'agent-instructions' && source.baseline === true) return 'ephemeral-env'
   if (kind === 'retry' && content.length === 0) return 'ephemeral-env'
+  if (content.length > 0 && content.every(block => block.type === 'tool-addition' || block.type === 'tool-removal')) {
+    return 'ephemeral-env'
+  }
   if (CORE_KINDS.has(kind) || form === 'recall' || form === 'relay') return 'core'
   if (kind === 'subagent-settled') return form === 'notice' ? 'notice' : 'core'
   if (form === 'instructions' || kind === 'skill-invocation' || kind === 'agent-instructions') {
@@ -508,7 +620,7 @@ function boundToolMeta(
   if (name === 'read' && Array.isArray(meta.lines) && meta.lines.length > READ_META_MAX_LINES) {
     return { ...meta, lines: meta.lines.slice(0, READ_META_MAX_LINES) }
   }
-  if ((name === 'edit' || name === 'write') && Array.isArray(meta.diffs)) {
+  if ((name === 'edit' || name === 'write' || name === 'apply_patch' || name === 'str_replace_editor') && Array.isArray(meta.diffs)) {
     return {
       ...meta,
       diffs: meta.diffs.map(item => isRecord(item) ? {
@@ -1410,13 +1522,21 @@ function planTurnForTier(
     if (tool.problem) keptProblems += 1
     const bounded = boundToolPayload(level, tool, tool.resultBlocks, tool.rawMeta, tool.resultText)
     const meta = isRecord(bounded.meta) ? bounded.meta : undefined
-    const isError = tool.name === 'bash' ? false : tool.isError
+    const hasNonZeroExit = (parseExitCode(tool.resultText) ?? 0) !== 0
+    const isError = tool.name === 'bash' && hasNonZeroExit ? false : tool.isError
     const ptcDispatches = tool.ptcDispatches === undefined || tool.ptcDispatches.length === 0
       ? undefined
       : tool.ptcDispatches.map(sub => {
         const subBounded = boundToolPayload(level, sub, sub.content, sub.meta)
         return {
-          ...sub,
+          rootCallId: sub.rootCallId,
+          parentCallId: sub.parentCallId,
+          subCallId: sub.subCallId,
+          name: sub.name,
+          arguments: sub.arguments,
+          isError: sub.isError,
+          problem: sub.problem,
+          interactive: sub.interactive,
           content: subBounded.blocks,
           ...(subBounded.meta === undefined ? {} : { meta: subBounded.meta }),
           ...(!sub.isError || sub.error === undefined ? {} : { error: sub.error }),
@@ -1526,6 +1646,22 @@ function planTurnForTier(
         .slice(lastToolEmittedIdx + 1)
         .filter(a => (a.itemId !== undefined ? itemOverrides?.[a.itemId] : undefined) !== 'drop')
       const tailSet = trailingAssistantSet(tailCandidates)
+      const emitsIntermediate = segment.assistants.map(assistant => {
+        const msgOv = assistant.itemId !== undefined ? itemOverrides?.[assistant.itemId] : undefined
+        const hasEmittedTool = assistant.tools.some(tool => {
+          const { ov, disp } = resolveTool(tool)
+          return disp === 'keep' || (ov !== 'drop' && (tool.ptcDispatches ?? []).some(sub => sub.interactive))
+        })
+        const forceEmitMsg = hasOverrides && msgOv === 'keep' && !tailSet.has(assistant)
+        return hasEmittedTool || forceEmitMsg
+      })
+      const finalIntermediateIdx = emitsIntermediate.lastIndexOf(true)
+      const closingPreview = segment.assistants
+        .slice(finalIntermediateIdx + 1)
+        .filter(a => (a.itemId !== undefined ? itemOverrides?.[a.itemId] : undefined) !== 'drop')
+      const closingPreviewTail = trailingAssistantTail(closingPreview)
+      const hasClosingReplyOrMedia = closingPreviewTail.texts.join('\n\n').trim() !== ''
+        || closingPreview.some(a => a.mediaBlocks.length > 0)
       let lastEmittedIdx = -1
 
       for (let i = 0; i < segment.assistants.length; i += 1) {
@@ -1556,8 +1692,12 @@ function planTurnForTier(
         }
         const blocks: Record<string, unknown>[] = [...pendingReasoning, ...stepReasoning]
         pendingReasoning.length = 0
-        pushDigest(pendingRoutine, blocks)
-        pendingRoutine.length = 0
+        const flushDigestHere = !hasClosingReplyOrMedia && i === finalIntermediateIdx
+        if (flushDigestHere) {
+          pendingRoutine.push(...routineTools)
+          pushDigest(pendingRoutine, blocks)
+          pendingRoutine.length = 0
+        }
         blocks.push(...pendingMedia)
         pendingMedia.length = 0
         if (msgOv !== 'drop') {
@@ -1569,7 +1709,7 @@ function planTurnForTier(
           blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
         }
         tokens += estimateBlocksTokens(blocks)
-        pendingRoutine.push(...routineTools)
+        if (!flushDigestHere) pendingRoutine.push(...routineTools)
         lastEmittedIdx = i
         segmentSteps.push({
           leading: takeLeading(),

@@ -54,7 +54,7 @@ import {
   type SegmentedControlOption,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { fetchBridge } from '@miorin/dsh-http-bridge/client'
-import { DISTILL_NATIVE_SELECTOR, distillGuard, inLayer } from './controls.js'
+import { DISTILL_NATIVE_SELECTOR, distillGuard, inLayer, retainSessionWhenReady } from './controls.js'
 import {
   DISTILL_CREATE_PATH,
   DISTILL_PREVIEW_PATH,
@@ -536,6 +536,16 @@ function errorKeyOf(code: string | undefined, fallback: 'loadFailed' | 'createFa
   return fallback
 }
 
+function formatHostError(
+  t: DistillT,
+  payload: { readonly error?: string; readonly detail?: unknown } | undefined,
+  fallback: 'loadFailed' | 'createFailed',
+): string {
+  const base = t(errorKeyOf(payload?.error, fallback))
+  const detail = typeof payload?.detail === 'string' ? payload.detail.trim() : ''
+  return detail === '' ? base : `${base} (${detail})`
+}
+
 function makeTurnPrefixSet(count: number): Set<number> {
   const next = new Set<number>()
   for (let turn = 1; turn <= count; turn += 1) next.add(turn)
@@ -745,18 +755,10 @@ export function DistillStage({
       throw new Error('sessions service unavailable')
     }
     const id = previewSessionId as SessionId
-    if (!sessions.list.getSnapshot().byId[id]) {
-      await sessions.refresh().catch(() => {})
-    }
-    if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
-    if (!sessions.list.getSnapshot().byId[id]) {
-      await sessions.refresh().catch(() => {})
-    }
-    if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
-    const reference = sessions.retain(id, {
+    const reference = await retainSessionWhenReady(sessions, id, {
       source: DISTILL_NS,
       facets: { conversation: true },
-    })
+    }, signal)
     try {
       const { session } = await reference.ready
       if (signal.aborted) {
@@ -977,13 +979,13 @@ export function DistillStage({
         headers: { Accept: 'application/json' },
         signal,
       })
-      const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewResponse> & { error?: string } | undefined
+      const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewResponse> & { error?: string; detail?: string } | undefined
       if (!isCurrent()) {
         if (payload?.previewSessionId) releasePreviewOnHost(payload.previewSessionId)
         return undefined
       }
       if (!response.ok || payload === undefined || !Array.isArray(payload.turns)) {
-        return { ok: false, errorText: t(errorKeyOf(payload?.error, 'loadFailed')) }
+        return { ok: false, errorText: formatHostError(t, payload, 'loadFailed') }
       }
       const next = { ...payload, historyMode: payload.historyMode ?? nextMode } as DistillPreviewResponse
       let entry: DisplayedPreview | undefined
@@ -1184,13 +1186,13 @@ export function DistillStage({
           locale,
         },
     }).then(async response => {
-      const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewSessionResponse> & { error?: string } | undefined
+      const payload = await response.json().catch(() => undefined) as Partial<DistillPreviewSessionResponse> & { error?: string; detail?: string } | undefined
       if (!isCurrent()) {
         if (payload?.previewSessionId) releasePreviewOnHost(payload.previewSessionId)
         return
       }
       if (!response.ok || payload?.ok !== true || typeof payload.previewSessionId !== 'string') {
-        showSubmitError(t(errorKeyOf(payload?.error, 'loadFailed')))
+        showSubmitError(formatHostError(t, payload, 'loadFailed'))
         setSwitchingPreview(false)
         return
       }
@@ -1200,14 +1202,14 @@ export function DistillStage({
         mountedKeyRef.current = conditionKey
         swapDisplayed(nextEntry, true)
         setSwitchingPreview(false)
-      } catch {
+      } catch (error) {
         if (!isCurrent()) return
-        showSubmitError(t('loadFailed'))
+        showSubmitError(error instanceof Error && error.message !== '' ? `${t('loadFailed')} (${error.message})` : t('loadFailed'))
         setSwitchingPreview(false)
       }
-    }).catch(() => {
+    }).catch((error: unknown) => {
       if (!isCurrent()) return
-      showSubmitError(t('loadFailed'))
+      showSubmitError(error instanceof Error && error.message !== '' ? `${t('loadFailed')} (${error.message})` : t('loadFailed'))
       setSwitchingPreview(false)
     })
   }, [
@@ -1396,10 +1398,10 @@ export function DistillStage({
           ...(activePreviewId === undefined ? {} : { previewSessionId: activePreviewId }),
         },
       })
-      const payload = await response.json().catch(() => undefined) as Partial<DistillCreateResponse> & { error?: string } | undefined
+      const payload = await response.json().catch(() => undefined) as Partial<DistillCreateResponse> & { error?: string; detail?: string } | undefined
       if (!aliveRef.current) return
       if (!response.ok || payload?.ok !== true || typeof payload.sessionId !== 'string') {
-        showSubmitError(t(errorKeyOf(payload?.error, 'createFailed')))
+        showSubmitError(formatHostError(t, payload, 'createFailed'))
         setCreating(false)
         creatingRef.current = false
         return
@@ -1675,7 +1677,7 @@ export function DistillStage({
                   {t('statsTools', { kept: stats.keptTools, folded: stats.foldedTools, dropped: stats.droppedTools })}
                 </span>
                 {stats.keptProblems > 0 ? (
-                  <span className="dsh-distill-stat-warn">
+                  <span className="dsh-distill-stat-problems">
                     {t('statsProblems', { count: stats.keptProblems })}
                   </span>
                 ) : null}

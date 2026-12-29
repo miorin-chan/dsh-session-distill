@@ -27,7 +27,7 @@ import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/d
 import { mountPluginStyle } from '@miorin/dsh-client-micro-ui/style'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { registerDistillCommand } from './commands.js'
-import { DISTILL_NATIVE_SELECTOR, distillGuard } from './controls.js'
+import { DISTILL_NATIVE_SELECTOR, distillGuard, ensureSessionOpenable } from './controls.js'
 import {
   DISTILL_CONVERSATION_SLOT,
   DistillStage,
@@ -422,8 +422,8 @@ ${distillGuard.css(DISTILL_NATIVE_SELECTOR)}
 .dsh-distill-stat-muted {
   color: var(--dsw-alias-label-tertiary);
 }
-.dsh-distill-stat-warn {
-  color: var(--dsw-alias-state-warn-primary);
+.dsh-distill-stat-problems {
+  color: var(--dsw-alias-label-secondary);
 }
 .dsh-distill-tier-desc {
   font-size: 12px;
@@ -529,12 +529,7 @@ export function apply(ctx: Context): void {
   const openCreatedSession = async (newSessionId: string): Promise<void> => {
     controller.close()
     const sessions = readOptional<ISessions>('sessions')
-    if (sessions !== undefined) {
-      await sessions.refresh().catch(() => {})
-      if (!sessions.list.getSnapshot().byId[newSessionId as SessionId]) {
-        await sessions.refresh().catch(() => {})
-      }
-    }
+    await ensureSessionOpenable(sessions, newSessionId as SessionId, DISTILL_NS)
     const workspace = readOptional<{ openSession?: (id: SessionId) => void }>('uiWorkspace')
     workspace?.openSession?.(newSessionId as SessionId)
     const layout = readOptional<{ selectPanel?: (panel: null) => void }>('layout')

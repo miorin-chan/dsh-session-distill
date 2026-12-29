@@ -116,7 +116,9 @@ function assertV4Tuples(tuples: readonly DistilledEventTuple[]) {
       const pending = openTools.get(msg.toolCallId)
       assert.ok(pending, `tool/result ${msg.toolCallId} without prior advertisement`)
       assert.equal(pending.started, true)
-      if (pending.name === 'bash') assert.equal(msg.isError, false, 'bash tool/result must keep isError: false')
+      if (pending.name === 'bash' && /\n?\[exit code: -?\d+\]\s*$/.test(msg.content.map(b => b.text ?? '').join(''))) {
+        assert.equal(msg.isError, false, 'bash tool/result with exit code must keep isError: false')
+      }
       if (data.error !== undefined) assert.equal(msg.isError, true, 'error metadata requires isError: true')
       openTools.delete(msg.toolCallId)
       surfaceCount += 1
@@ -1473,4 +1475,237 @@ test('item overrides handle reasoning promotion, failing-tool drop, PTC run_code
     }),
     (error: unknown) => (error as { code?: string }).code === 'DISTILL_EMPTY_SELECTION',
   )
+})
+
+test('runtime snapshot filtering, consolidated summary digests, tool labels, markdown escaping, and tool payload hygiene', () => {
+  let seq = 0
+  const next = (e: Omit<RawSessionEvent, 'seq'>): RawSessionEvent => ({ ...e, seq: seq++ })
+  const toolCall = (turn: number, step: number, callId: string, name: string, args: unknown, resultText: string, extra?: {
+    isError?: boolean
+    error?: Record<string, unknown>
+    meta?: Record<string, unknown>
+  }): RawSessionEvent[] => [
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn, step,
+        message: {
+          id: `a-${callId}`, role: 'assistant',
+          source: { kind: 'model', provider: 'p', model: 'm' },
+          content: [{ type: 'tool-call', id: callId, name, arguments: typeof args === 'string' ? args : JSON.stringify(args) }],
+        },
+      },
+    }),
+    next({ type: 'tool/call', data: { turn, step, callId, name, arguments: typeof args === 'string' ? args : JSON.stringify(args) } }),
+    next({
+      type: 'tool/result', surfaceOp: 'append',
+      data: {
+        turn, step,
+        ...(extra?.error === undefined ? {} : { error: extra.error }),
+        ...(extra?.meta === undefined ? {} : { meta: extra.meta }),
+        message: {
+          id: `r-${callId}`, role: 'tool',
+          source: { kind: 'tool', callId },
+          toolCallId: callId,
+          isError: extra?.isError ?? false,
+          content: [{ type: 'text', text: resultText }],
+        },
+      },
+    }),
+  ]
+
+  const events: RawSessionEvent[] = [
+    next({ type: 'turn/start', data: { turn: 1 } }),
+    next({ type: 'step/start', data: { turn: 1, step: 1 } }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Run research' }] },
+    }),
+    ...toolCall(1, 1, 'r-tl', 'timeline_tasks', { title: 'Plan UI' }, 'ok'),
+    ...toolCall(1, 2, 'r-patch', 'apply_patch', { input: '*** Begin Patch\n*** Update File: src/layout.html\n@@\n' }, 'patched', {
+      meta: { diffs: [{ path: 'src/layout.html', oldText: 'O'.repeat(8_000), newText: 'N'.repeat(8_000) }] },
+    }),
+    ...toolCall(1, 3, 'r-wf1', 'web_fetch', { url: 'https://arxiv.org/abs/1234.5678' }, 'paper'),
+    ...toolCall(1, 4, 'r-wf2', 'web_fetch', { url: 'https://arxiv.org/abs/1234.5678' }, 'paper'),
+    ...toolCall(1, 5, 'r-glob', 'glob', { pattern: '**/*.md' }, 'README.md'),
+    ...toolCall(1, 6, 'r-bt', 'bash', { command: 'echo `pwd`' }, '/repo'),
+    // Mid-turn runtime mechanics and notices must NOT split the turn in summary mode.
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u-reg', role: 'user', source: { kind: 'tool-registry' }, content: [{ type: 'text', text: 'TOOLS_UPDATED' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u-blocks', role: 'user', source: { kind: 'custom-tools' }, content: [{ type: 'tool-addition', name: 'x' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u-rem', role: 'user', source: { kind: 'latest-reminder' }, content: [{ type: 'text', text: 'LATEST_REM' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u-ptc', role: 'user', source: { kind: 'ptc-mode' }, content: [{ type: 'text', text: 'PTC_ON' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u-cwd', role: 'user', source: { kind: 'working-directory' }, content: [{ type: 'text', text: 'CWD_NOTE' }] },
+    }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u-goal', role: 'user', source: { kind: 'tool-goal' }, content: [{ type: 'text', text: 'GOAL_NOTE' }] },
+    }),
+    // Failing tool #1 (bash timeout without exit code) keeps isError: true and error.
+    ...toolCall(1, 7, 'f-bash-timeout', 'bash', { command: 'sleep 99' }, 'Timed out waiting', {
+      isError: true,
+      error: { kind: 'timeout', message: 'Timed out' },
+    }),
+    // Routine tool between two failing tools.
+    ...toolCall(1, 8, 'r-mid', 'read', { file_path: '/repo/src/__init__.py' }, 'py'),
+    // Failing tool #2 (bash non-zero exit code) keeps isError: false and counts as problem.
+    ...toolCall(1, 9, 'f-bash-exit', 'bash', { command: 'false' }, 'boom\n[exit code: 1]', { isError: false }),
+    // Routine tool with tag metacharacters and a PTC call carrying stale sub.error when isError is false.
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 10,
+        message: {
+          id: 'a-ptc', role: 'assistant',
+          source: { kind: 'model', provider: 'p', model: 'm' },
+          content: [{ type: 'tool-call', id: 'c-ptc-bad', name: 'run_code', arguments: '{"description":"run checks"}' }],
+        },
+      },
+    }),
+    next({ type: 'tool/call', data: { turn: 1, step: 10, callId: 'c-ptc-bad', name: 'run_code', arguments: '{"description":"run checks"}' } }),
+    next({ type: 'tool/ptc-dispatch-start', data: { turn: 1, step: 10, rootCallId: 'c-ptc-bad', parentCallId: 'c-ptc-bad', subCallId: 'sub-ok', name: 'read', arguments: { file_path: '/a.ts' } } }),
+    next({ type: 'tool/ptc-dispatch', data: { turn: 1, step: 10, rootCallId: 'c-ptc-bad', parentCallId: 'c-ptc-bad', subCallId: 'sub-ok', name: 'read', isError: false, error: { kind: 'stale', message: 'OLD' }, content: [{ type: 'text', text: 'ok' }] } }),
+    next({
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 1, step: 10, error: { kind: 'runtime', message: 'fail' }, message: { id: 'r-ptc-bad', role: 'tool', source: { kind: 'tool', callId: 'c-ptc-bad' }, toolCallId: 'c-ptc-bad', isError: true, content: [{ type: 'text', text: 'ptc failed' }] } },
+    }),
+    ...toolCall(1, 11, 'r-tag', 'read', { file_path: '/repo/<tag>.txt' }, 'tag'),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 12,
+        message: {
+          id: 'a-final', role: 'assistant',
+          source: { kind: 'model', provider: 'p', model: 'm' },
+          content: [{ type: 'text', text: 'DONE_SUMMARY' }],
+        },
+      },
+    }),
+    next({ type: 'step/end', data: { turn: 1, step: 12 } }),
+    next({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }),
+
+    // Turn 2: woken solely by a notice (ptc-mode) -> wake trigger survives across all tiers.
+    next({ type: 'turn/start', data: { turn: 2 } }),
+    next({ type: 'step/start', data: { turn: 2, step: 1 } }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u2-ptc', role: 'user', source: { kind: 'ptc-mode' }, content: [{ type: 'text', text: 'WAKE_NOTICE' }] },
+    }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 2, step: 1,
+        message: { id: 'a2-final', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'ACK' }] },
+      },
+    }),
+    next({ type: 'step/end', data: { turn: 2, step: 1 } }),
+    next({ type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }),
+
+    // Turn 3: pre-question routine tool followed by ask_user_question (no text after it before reply)
+    // must flush its digest BEFORE user-question-reply.
+    next({ type: 'turn/start', data: { turn: 3 } }),
+    next({ type: 'step/start', data: { turn: 3, step: 1 } }),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u3', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Ask me' }] },
+    }),
+    ...toolCall(3, 1, 'r-pre-ask', 'read', { file_path: '/repo/pre.ts' }, 'pre'),
+    ...toolCall(3, 2, 'c-ask3', 'ask_user_question', { questions: [{ id: 'q1', header: 'H', prompt: 'Pick?' }] }, 'answered'),
+    next({
+      type: 'user/message', surfaceOp: 'append',
+      data: { id: 'u3-reply', role: 'user', source: { kind: 'user-question-reply' }, content: [{ type: 'text', text: 'Option A' }] },
+    }),
+    next({
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 3, step: 3,
+        message: { id: 'a3-final', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'AFTER_ASK' }] },
+      },
+    }),
+    next({ type: 'step/end', data: { turn: 3, step: 3 } }),
+    next({ type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } }),
+  ]
+
+  const outline = buildDistilledSessionEvents(events, { level: 'outline', throughTurn: 3, title: 'O', locale: 'zh' })
+  assertV4Tuples(outline.tuples)
+  const outlineKinds = outline.tuples.filter(([t]) => t === 'user/message').map(([, d]) => (d.source as { kind: string }).kind)
+  assert.deepEqual(outlineKinds, ['user', 'ptc-mode', 'user', 'user-question-reply'])
+
+  const summary = buildDistilledSessionEvents(events, { level: 'summary', throughTurn: 3, title: 'S', locale: 'zh' })
+  assertV4Tuples(summary.tuples)
+  const summaryKinds = summary.tuples.filter(([t]) => t === 'user/message').map(([, d]) => (d.source as { kind: string }).kind)
+  assert.deepEqual(summaryKinds, ['user', 'ptc-mode', 'user', 'user-question-reply'])
+
+  const t1Assistants = summary.tuples
+    .filter(([t, d]) => t === 'assistant/message' && d.turn === 1)
+    .map(([, d]) => (d.message as { content: Record<string, unknown>[] }).content)
+  // All tool-only steps in Turn 1 stay pure tool-call steps with ZERO injected text blocks.
+  for (const content of t1Assistants.slice(0, -1)) {
+    assert.equal(content.some(b => b.type === 'text'), false, 'intermediate tool-only step must not emit folded digest prose')
+  }
+  const t1FinalText = t1Assistants.at(-1)!
+    .filter(b => b.type === 'text')
+    .map(b => String(b.text))
+    .join('\n')
+  assert.equal((t1FinalText.match(/> 已折叠 /g) ?? []).length, 1, 'Turn 1 emits one consolidated folded digest blockquote')
+  assert.ok(t1FinalText.includes('> 已折叠 8 个常规工具：'), `unexpected digest: ${t1FinalText}`)
+  assert.ok(t1FinalText.includes('`timeline_tasks Plan UI`'), 'tool name must survive parsed.title')
+  assert.ok(t1FinalText.includes('`apply_patch layout.html`'), 'apply_patch extracts patched basename')
+  assert.ok(t1FinalText.includes('`web_fetch arxiv.org/1234.5678` ×2'), 'duplicate web_fetch labels collapse with ×2')
+  assert.ok(t1FinalText.includes('`glob **/*.md`'), 'glob pattern is wrapped in inline code')
+  assert.ok(t1FinalText.includes('`` bash echo `pwd` ``'), `backticks inside command use padded double-backtick fence: ${t1FinalText}`)
+  assert.ok(t1FinalText.includes('DONE_SUMMARY'))
+
+  // bash timeout keeps isError: true and error; bash non-zero exit keeps isError: false.
+  const timeoutData = summary.tuples.find(([t, d]) => t === 'tool/result' && (d.message as { toolCallId: string }).toolCallId === 'f-bash-timeout')![1]
+  assert.equal((timeoutData.message as { isError: boolean }).isError, true)
+  assert.deepEqual(timeoutData.error, { kind: 'timeout', message: 'Timed out' })
+  const exitData = summary.tuples.find(([t, d]) => t === 'tool/result' && (d.message as { toolCallId: string }).toolCallId === 'f-bash-exit')![1]
+  assert.equal((exitData.message as { isError: boolean }).isError, false)
+  assert.equal(summary.keptProblems, 3)
+
+  // PTC sub-dispatch with isError: false strips stale sub.error.
+  const ptcSub = summary.tuples.find(([t, d]) => t === 'tool/ptc-dispatch' && d.subCallId === 'sub-ok')![1]
+  assert.equal(ptcSub.error, undefined)
+
+  // Turn 3 pre-question digest is emitted before user-question-reply.
+  const t3Start = summary.tuples.findIndex(([t, d]) => t === 'turn/start' && d.turn === 3)
+  const t3End = summary.tuples.findIndex(([t, d]) => t === 'turn/end' && d.turn === 3)
+  const t3Order = summary.tuples
+    .slice(t3Start, t3End)
+    .filter(([t]) => t === 'user/message' || t === 'assistant/message')
+    .map(([t, d]) => {
+      if (t === 'user/message') return `u:${(d.source as { kind: string }).kind}`
+      const text = (d.message as { content: { type: string; text?: string }[] }).content
+        .filter(b => b.type === 'text')
+        .map(b => b.text ?? '')
+        .join('')
+      return `a:${text}`
+    })
+  const t3DigestIdx = t3Order.findIndex(item => item.includes('已折叠 1 个常规工具'))
+  const t3ReplyIdx = t3Order.indexOf('u:user-question-reply')
+  assert.ok(t3DigestIdx >= 0 && t3DigestIdx < t3ReplyIdx, `expected pre-ask digest before reply: ${JSON.stringify(t3Order)}`)
+
+  // Detailed keeps notices (ptc-mode, working-directory, tool-goal), strips runtime mechanics, and bounds apply_patch diffs.
+  const detailed = buildDistilledSessionEvents(events, { level: 'detailed', throughTurn: 1, title: 'D', locale: 'en' })
+  assertV4Tuples(detailed.tuples)
+  const detailedKinds = detailed.tuples.filter(([t]) => t === 'user/message').map(([, d]) => (d.source as { kind: string }).kind)
+  assert.deepEqual(detailedKinds, ['user', 'ptc-mode', 'working-directory', 'tool-goal'])
+  const patchRes = detailed.tuples.find(([t, d]) => t === 'tool/result' && (d.message as { toolCallId: string }).toolCallId === 'r-patch')![1]
+  const diff = ((patchRes.meta as { diffs: { oldText: string; newText: string }[] }).diffs)[0]!
+  assert.ok(diff.oldText.length < 7_000 && diff.oldText.includes('[truncated '))
+  assert.ok(diff.newText.length < 7_000 && diff.newText.includes('[truncated '))
 })

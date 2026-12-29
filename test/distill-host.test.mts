@@ -361,6 +361,7 @@ test('preview-session swaps, releases, enforces 8-slot LRU eviction, and dispose
   }
   assert.equal(ids[0], formatDistillPreviewSessionId(1))
   assert.equal(ids[7], formatDistillPreviewSessionId(8))
+  assert.equal(ids[8], formatDistillPreviewSessionId(9), '9th mount must allocate a fresh monotonic slot instead of colliding with evicted slot 1')
   assert.equal(previewDetaches.includes(ids[0]!), true, '9th mount must evict oldest active preview')
 
   // Swap with explicit previousPreviewSessionId detaches the previous slot.

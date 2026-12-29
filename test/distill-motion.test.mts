@@ -1471,3 +1471,142 @@ test('NativeDistillConversation mounts inline turn and item portal controls afte
     },
   })
 })
+
+test('catalog sync resolves via subscribe push without disk scans and retries past stale single-flight refreshes', async () => {
+  const { ensureSessionOpenable, retainSessionWhenReady } = await import('../src/client/controls.ts')
+
+  // Case 1: api-session/added arrives asynchronously via subscribe -> zero refresh() calls.
+  const idPush = formatDistillPreviewSessionId(9)
+  const byIdPush: Record<string, { retainedBy: Record<string, number> }> = {}
+  const listenersPush = new Set<() => void>()
+  let refreshCallsPush = 0
+  const sessionsPush = {
+    list: {
+      getSnapshot: () => ({ byId: byIdPush }),
+      subscribe(fn: () => void) {
+        listenersPush.add(fn)
+        return () => { listenersPush.delete(fn) }
+      },
+    },
+    async refresh() { refreshCallsPush += 1 },
+    retain(id: string) {
+      if (!byIdPush[id]) throw new Error(`sessions.retain: unknown session ${id}`)
+      return { ready: Promise.resolve({ session: { getSnapshot: () => ({ openState: 'open' }) } }), release: () => {} }
+    },
+  }
+  const pushTimer = setTimeout(() => {
+    byIdPush[idPush] = { retainedBy: {} }
+    for (const fn of listenersPush) fn()
+  }, 10)
+  try {
+    const ref = await retainSessionWhenReady(sessionsPush as never, idPush as never, { source: 'dsh-session-distill' })
+    assert.ok(ref)
+    assert.equal(refreshCallsPush, 0, 'WebSocket push must avoid full disk refresh()')
+    assert.equal(listenersPush.size, 0, 'subscription must clean up on resolution')
+  } finally {
+    clearTimeout(pushTimer)
+  }
+
+  // Case 2: WebSocket push delayed and first refresh() returns stale single-flight snapshot -> retries cleanly.
+  const idRetry = 'session-created-after-stale-refresh'
+  const byIdRetry: Record<string, { retainedBy: Record<string, number> }> = {}
+  let refreshCallsRetry = 0
+  const sessionsRetry = {
+    list: {
+      getSnapshot: () => ({ byId: byIdRetry }),
+      subscribe: () => () => {},
+    },
+    async refresh() {
+      refreshCallsRetry += 1
+      if (refreshCallsRetry === 2) {
+        byIdRetry[idRetry] = { retainedBy: {} }
+      }
+    },
+    retain(id: string) {
+      if (!byIdRetry[id]) throw new Error(`sessions.retain: unknown session ${id}`)
+      return { ready: Promise.resolve({ session: { getSnapshot: () => ({ openState: 'open' }) } }), release: () => {} }
+    },
+  }
+  await ensureSessionOpenable(sessionsRetry as never, idRetry as never, 'dsh-session-distill')
+  assert.equal(refreshCallsRetry, 2, 'must retry refresh() past stale first pull')
+  assert.ok(byIdRetry[idRetry])
+})
+
+test('host error detail surfaces on preview and create failures without altering bare error keys', async t => {
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  let previewAttempt = 0
+  const harness = await mountClientHarness({
+    fetch: async url => {
+      if (url.startsWith('/api/dsh-session-distill/preview?')) {
+        previewAttempt += 1
+        if (previewAttempt === 1) {
+          return { ok: false, json: async () => ({ error: 'preview-unavailable', detail: 'disk read error' }) }
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            sourceTitle: 'Detail test',
+            totalTurns: 1,
+            defaultThroughTurn: 1,
+            previewLevel: 'summary',
+            previewThroughTurn: 1,
+            turns: [{
+              turn: 1, promptExcerpt: 'Hello', sourceTokens: 100,
+              tiers: {
+                outline: { tokens: 50, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                summary: { tokens: 50, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+                detailed: { tokens: 50, keptTools: 0, foldedTools: 0, droppedTools: 0, keptProblems: 0 },
+              },
+            }],
+          }),
+        }
+      }
+      if (url === '/api/dsh-session-distill/create') {
+        return { ok: false, json: async () => ({ error: 'create-failed', detail: 'ENOSPC' }) }
+      }
+      return { ok: false, json: async () => ({}) }
+    },
+  })
+
+  const translate = (key: string) => key
+  let renderer!: ReturnType<typeof TestRenderer.create>
+  await TestRenderer.act(async () => {
+    renderer = TestRenderer.create(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(harness.ActionButton, { sessionId: 'session-source', messageId: 'msg-1', t: translate }),
+        React.createElement(harness.OverlayHost, {
+          t: translate,
+          SessionProvider: ({ children }: { children: React.ReactNode }) => React.createElement(React.Fragment, null, children),
+          renderSlot: () => null,
+        }),
+      ),
+    )
+  })
+  t.after(async () => {
+    await TestRenderer.act(async () => { renderer.unmount() })
+    harness.dispose()
+  })
+
+  const trigger = renderer.root.find(node => node.props?.['data-session-distill-trigger'] === '')
+  await TestRenderer.act(async () => {
+    ;(trigger.props.onClick as (event: { currentTarget: { getBoundingClientRect: () => DOMRectInit } }) => void)({
+      currentTarget: { getBoundingClientRect: () => ({ left: 486, top: 346, width: 28, height: 28 }) },
+    })
+  })
+  const alert = renderer.root.find(node => node.props?.role === 'alert')
+  const alertText = renderer.root.findAll(node => node.type === 'span' && typeof node.props?.children === 'string' && node.props.children.includes('disk read error'))
+  assert.ok(alert)
+  assert.equal(alertText[0]!.props.children, 'loadFailed (disk read error)')
+
+  const retryBtn = renderer.root.find(node => node.type === 'button' && node.props?.children === 'retry')
+  await TestRenderer.act(async () => {
+    ;(retryBtn.props.onClick as () => void)()
+  })
+  const confirmBtn = renderer.root.find(node => node.props?.['data-distill-confirm'] === '')
+  await TestRenderer.act(async () => {
+    ;(confirmBtn.props.onClick as () => void)()
+  })
+  assert.equal(renderer.root.find(node => node.type === harness.Toast).props.text, 'createFailed (ENOSPC)')
+})
