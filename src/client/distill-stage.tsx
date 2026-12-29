@@ -54,7 +54,7 @@ import {
   type SegmentedControlOption,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { fetchBridge } from '@miorin/dsh-http-bridge/client'
-import { DISTILL_NATIVE_SELECTOR, distillGuard, inLayer, retainSessionWhenReady } from './controls.js'
+import { DISTILL_NATIVE_SELECTOR, distillGuard, inLayer, retainWhenCataloged } from './controls.js'
 import {
   DISTILL_CREATE_PATH,
   DISTILL_PREVIEW_PATH,
@@ -755,7 +755,7 @@ export function DistillStage({
       throw new Error('sessions service unavailable')
     }
     const id = previewSessionId as SessionId
-    const reference = await retainSessionWhenReady(sessions, id, {
+    const reference = await retainWhenCataloged(sessions, id, {
       source: DISTILL_NS,
       facets: { conversation: true },
     }, signal)
@@ -1196,17 +1196,11 @@ export function DistillStage({
         setSwitchingPreview(false)
         return
       }
-      try {
-        const nextEntry = await activatePreviewSession(payload.previewSessionId, controller.signal, isCurrent)
-        if (nextEntry === undefined) return
-        mountedKeyRef.current = conditionKey
-        swapDisplayed(nextEntry, true)
-        setSwitchingPreview(false)
-      } catch (error) {
-        if (!isCurrent()) return
-        showSubmitError(error instanceof Error && error.message !== '' ? `${t('loadFailed')} (${error.message})` : t('loadFailed'))
-        setSwitchingPreview(false)
-      }
+      const nextEntry = await activatePreviewSession(payload.previewSessionId, controller.signal, isCurrent)
+      if (nextEntry === undefined) return
+      mountedKeyRef.current = conditionKey
+      swapDisplayed(nextEntry, true)
+      setSwitchingPreview(false)
     }).catch((error: unknown) => {
       if (!isCurrent()) return
       showSubmitError(error instanceof Error && error.message !== '' ? `${t('loadFailed')} (${error.message})` : t('loadFailed'))

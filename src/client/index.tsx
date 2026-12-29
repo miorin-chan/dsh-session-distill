@@ -27,7 +27,7 @@ import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/d
 import { mountPluginStyle } from '@miorin/dsh-client-micro-ui/style'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { registerDistillCommand } from './commands.js'
-import { DISTILL_NATIVE_SELECTOR, distillGuard, ensureSessionOpenable } from './controls.js'
+import { DISTILL_NATIVE_SELECTOR, distillGuard, waitForCatalogSession } from './controls.js'
 import {
   DISTILL_CONVERSATION_SLOT,
   DistillStage,
@@ -528,12 +528,13 @@ export function apply(ctx: Context): void {
 
   const openCreatedSession = async (newSessionId: string): Promise<void> => {
     controller.close()
-    const sessions = readOptional<ISessions>('sessions')
-    await ensureSessionOpenable(sessions, newSessionId as SessionId, DISTILL_NS)
     const workspace = readOptional<{ openSession?: (id: SessionId) => void }>('uiWorkspace')
-    workspace?.openSession?.(newSessionId as SessionId)
-    const layout = readOptional<{ selectPanel?: (panel: null) => void }>('layout')
-    layout?.selectPanel?.(null)
+    if (workspace?.openSession !== undefined) {
+      const sessions = readOptional<ISessions>('sessions')
+      if (sessions !== undefined) await waitForCatalogSession(sessions, newSessionId)
+      workspace.openSession(newSessionId as SessionId)
+    }
+    readOptional<{ selectPanel?: (panel: null) => void }>('layout')?.selectPanel?.(null)
   }
 
   ctx.effect(() => {

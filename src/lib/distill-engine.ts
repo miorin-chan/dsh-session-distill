@@ -426,36 +426,29 @@ function extractApplyPatchLabel(patchText: string): string | undefined {
   return files.length === 1 ? `apply_patch ${files[0]}` : `apply_patch ${files[0]} (+${files.length - 1})`
 }
 
+const PATH_LABEL_TOOLS = new Set(['read', 'edit', 'write', 'read_image', 'str_replace_editor'])
+const GENERIC_LABEL_KEYS = [
+  'description', 'command', 'cmd', 'query', 'pattern', 'title',
+  'objective', 'task', 'role', 'action', 'prompt', 'file_path', 'path', 'target',
+] as const
+
 function toolLabelOf(name: string, argsRaw: string): string {
   try {
     const parsed: unknown = JSON.parse(argsRaw)
     if (isRecord(parsed)) {
-      if (name === 'read' || name === 'edit' || name === 'write' || name === 'read_image') {
+      if (PATH_LABEL_TOOLS.has(name)) {
         const filePath = firstNonEmptyString(parsed, ['file_path', 'path'])
         if (filePath !== undefined) return `${name} ${basenameOfPath(filePath)}`
       }
-      if (name === 'str_replace_editor') {
-        const filePath = firstNonEmptyString(parsed, ['path'])
-        if (filePath !== undefined) return `${name} ${basenameOfPath(filePath)}`
-      }
       if (name === 'apply_patch' && typeof parsed.input === 'string') {
-        const patchLabel = extractApplyPatchLabel(parsed.input)
-        if (patchLabel !== undefined) return patchLabel
-      }
-      if (name === 'bash' || name === 'pwsh' || name === 'exec_command') {
-        const desc = firstNonEmptyString(parsed, ['description', 'command', 'cmd'])
-        if (desc !== undefined) return `${name} ${singleLineExcerpt(desc, 40)}`
-      }
-      if ((name === 'grep' || name === 'glob') && typeof parsed.pattern === 'string' && parsed.pattern.trim() !== '') {
-        return `${name} ${singleLineExcerpt(parsed.pattern, 36)}`
+        return extractApplyPatchLabel(parsed.input) ?? name
       }
       if (name === 'web_fetch') {
         const urlRaw = firstNonEmptyString(parsed, ['url', 'uri'])
         if (urlRaw !== undefined) {
           try {
             const u = new URL(urlRaw)
-            const segs = u.pathname.split('/').filter(Boolean)
-            const lastSeg = segs.at(-1)
+            const lastSeg = u.pathname.split('/').filter(Boolean).at(-1)
             const suffix = lastSeg !== undefined && lastSeg.length <= 20 ? `/${lastSeg}` : ''
             return `web_fetch ${singleLineExcerpt(`${u.hostname}${suffix}`, 40)}`
           } catch {
@@ -463,45 +456,19 @@ function toolLabelOf(name: string, argsRaw: string): string {
           }
         }
       }
-      if (name === 'web_search') {
-        const query = firstNonEmptyString(parsed, ['query'])
-          ?? (Array.isArray(parsed.queries) ? parsed.queries.find((q): q is string => typeof q === 'string' && q.trim() !== '')?.trim() : undefined)
-        if (query !== undefined) return `web_search ${singleLineExcerpt(query, 36)}`
-      }
-      if (name.startsWith('subagent')) {
-        const detail = firstNonEmptyString(parsed, ['description', 'objective', 'task', 'role', 'prompt'])
-        if (detail !== undefined) return `${name} ${singleLineExcerpt(detail, 36)}`
-      }
-      if (name === 'run_code' || name === 'cua_run_code') {
-        const desc = firstNonEmptyString(parsed, ['description'])
-        if (desc !== undefined) return `${name} ${singleLineExcerpt(desc, 36)}`
-      }
       if (name === 'present' && Array.isArray(parsed.files) && isRecord(parsed.files[0])) {
         const filePath = firstNonEmptyString(parsed.files[0], ['path'])
-        const target = filePath !== undefined
-          ? basenameOfPath(filePath)
-          : firstNonEmptyString(parsed.files[0], ['title'])
+        const target = filePath !== undefined ? basenameOfPath(filePath) : firstNonEmptyString(parsed.files[0], ['title'])
         if (target !== undefined) return `present ${singleLineExcerpt(target, 32)}`
       }
-      const generic = firstNonEmptyString(parsed, [
-        'description',
-        'title',
-        'objective',
-        'task',
-        'action',
-        'query',
-        'pattern',
-        'file_path',
-        'path',
-        'target',
-      ])
-      if (generic !== undefined) return `${name} ${singleLineExcerpt(generic, 32)}`
+      const detail = firstNonEmptyString(parsed, GENERIC_LABEL_KEYS)
+        ?? (Array.isArray(parsed.queries)
+          ? parsed.queries.find((q): q is string => typeof q === 'string' && q.trim() !== '')?.trim()
+          : undefined)
+      if (detail !== undefined) return `${name} ${singleLineExcerpt(detail, 36)}`
     }
   } catch {
-    if (name === 'apply_patch') {
-      const patchLabel = extractApplyPatchLabel(argsRaw)
-      if (patchLabel !== undefined) return patchLabel
-    }
+    if (name === 'apply_patch') return extractApplyPatchLabel(argsRaw) ?? name
   }
   return name
 }
@@ -1528,15 +1495,9 @@ function planTurnForTier(
       ? undefined
       : tool.ptcDispatches.map(sub => {
         const subBounded = boundToolPayload(level, sub, sub.content, sub.meta)
+        const { meta: _rawMeta, error: _rawError, ...subBase } = sub
         return {
-          rootCallId: sub.rootCallId,
-          parentCallId: sub.parentCallId,
-          subCallId: sub.subCallId,
-          name: sub.name,
-          arguments: sub.arguments,
-          isError: sub.isError,
-          problem: sub.problem,
-          interactive: sub.interactive,
+          ...subBase,
           content: subBounded.blocks,
           ...(subBounded.meta === undefined ? {} : { meta: subBounded.meta }),
           ...(!sub.isError || sub.error === undefined ? {} : { error: sub.error }),
@@ -1646,22 +1607,6 @@ function planTurnForTier(
         .slice(lastToolEmittedIdx + 1)
         .filter(a => (a.itemId !== undefined ? itemOverrides?.[a.itemId] : undefined) !== 'drop')
       const tailSet = trailingAssistantSet(tailCandidates)
-      const emitsIntermediate = segment.assistants.map(assistant => {
-        const msgOv = assistant.itemId !== undefined ? itemOverrides?.[assistant.itemId] : undefined
-        const hasEmittedTool = assistant.tools.some(tool => {
-          const { ov, disp } = resolveTool(tool)
-          return disp === 'keep' || (ov !== 'drop' && (tool.ptcDispatches ?? []).some(sub => sub.interactive))
-        })
-        const forceEmitMsg = hasOverrides && msgOv === 'keep' && !tailSet.has(assistant)
-        return hasEmittedTool || forceEmitMsg
-      })
-      const finalIntermediateIdx = emitsIntermediate.lastIndexOf(true)
-      const closingPreview = segment.assistants
-        .slice(finalIntermediateIdx + 1)
-        .filter(a => (a.itemId !== undefined ? itemOverrides?.[a.itemId] : undefined) !== 'drop')
-      const closingPreviewTail = trailingAssistantTail(closingPreview)
-      const hasClosingReplyOrMedia = closingPreviewTail.texts.join('\n\n').trim() !== ''
-        || closingPreview.some(a => a.mediaBlocks.length > 0)
       let lastEmittedIdx = -1
 
       for (let i = 0; i < segment.assistants.length; i += 1) {
@@ -1692,12 +1637,6 @@ function planTurnForTier(
         }
         const blocks: Record<string, unknown>[] = [...pendingReasoning, ...stepReasoning]
         pendingReasoning.length = 0
-        const flushDigestHere = !hasClosingReplyOrMedia && i === finalIntermediateIdx
-        if (flushDigestHere) {
-          pendingRoutine.push(...routineTools)
-          pushDigest(pendingRoutine, blocks)
-          pendingRoutine.length = 0
-        }
         blocks.push(...pendingMedia)
         pendingMedia.length = 0
         if (msgOv !== 'drop') {
@@ -1709,7 +1648,7 @@ function planTurnForTier(
           blocks.push({ type: 'tool-call', id: planned.callId, name: planned.name, arguments: planned.arguments })
         }
         tokens += estimateBlocksTokens(blocks)
-        if (!flushDigestHere) pendingRoutine.push(...routineTools)
+        pendingRoutine.push(...routineTools)
         lastEmittedIdx = i
         segmentSteps.push({
           leading: takeLeading(),
@@ -1727,12 +1666,26 @@ function planTurnForTier(
         .slice(lastEmittedIdx + 1)
         .filter(a => (a.itemId !== undefined ? itemOverrides?.[a.itemId] : undefined) !== 'drop')
       const tail = trailingAssistantTail(closingCandidates)
-      const hasClosing = pendingReasoning.length > 0 || pendingRoutine.length > 0 || pendingMedia.length > 0 || tail.texts.length > 0
+      const reply = tail.texts.join('\n\n').trim()
+      const hasNonRoutineClosing = pendingReasoning.length > 0 || pendingMedia.length > 0 || reply !== ''
+      if (
+        !hasNonRoutineClosing
+        && pendingRoutine.length > 0
+        && segmentSteps.length > 0
+        && lastEmittedIdx === segment.assistants.length - 1
+      ) {
+        const lastBlocks = segmentSteps[segmentSteps.length - 1]!.assistant!.blocks as Record<string, unknown>[]
+        const insertAt = lastBlocks.findIndex(b => b.type !== 'reasoning')
+        const digestBlocks: Record<string, unknown>[] = []
+        pushDigest(pendingRoutine, digestBlocks)
+        pendingRoutine.length = 0
+        lastBlocks.splice(insertAt === -1 ? lastBlocks.length : insertAt, 0, ...digestBlocks)
+      }
+      const hasClosing = hasNonRoutineClosing || pendingRoutine.length > 0
       const needNote = isFinalSegment && !hasClosing
       if (hasClosing || needNote) {
         const blocks: Record<string, unknown>[] = [...pendingReasoning, ...pendingMedia]
         pushDigest(pendingRoutine, blocks)
-        const reply = tail.texts.join('\n\n').trim()
         if (reply !== '') blocks.push({ type: 'text', text: reply })
         else if (needNote) {
           blocks.push({

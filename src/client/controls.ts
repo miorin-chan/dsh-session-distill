@@ -11,17 +11,12 @@
 
 import { createReadonlyConversationGuard } from '@miorin/dsh-readonly-conversation'
 
-export interface SessionCatalogLike<
-  TId extends string = string,
-  TOptions = unknown,
-  TRef extends { release(): void } = { release(): void },
-> {
+interface SessionListSource {
   readonly list: {
     getSnapshot(): { readonly byId: Readonly<Record<string, unknown>> }
     subscribe(listener: () => void): () => void
   }
   refresh(): Promise<unknown>
-  retain(id: TId, options: TOptions): TRef
 }
 
 export const DISTILL_NATIVE_SELECTOR = '.dsh-distill-native'
@@ -42,106 +37,47 @@ export function inLayer(target: EventTarget | null): boolean {
   return el?.closest(OPEN_LAYER) != null
 }
 
-function isUnknownSessionError(error: unknown): boolean {
-  return error instanceof Error && error.message.includes('unknown session')
-}
-
 /**
- * Wait for a newly mounted or created session to enter `sessions.list`,
- * preferring the live `api-session/added` WebSocket push over disk scans and
- * retrying `refresh()` past stale single-flight pulls.
+ * Wait for `id` to appear in `sessions.list`, resolving immediately on the
+ * `api-session/added` push and polling `refresh()` only after a 60ms grace window.
  */
-export function waitForSessionCatalogEntry<TId extends string>(
-  sessions: Pick<SessionCatalogLike<TId>, 'list' | 'refresh'>,
-  id: TId,
+export async function waitForCatalogSession(
+  sessions: SessionListSource,
+  id: string,
   signal?: AbortSignal,
-  timeoutMs = 4_000,
-): Promise<boolean> {
-  if (sessions.list.getSnapshot().byId[id]) return Promise.resolve(true)
-  if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
-
-  return new Promise<boolean>((resolve, reject) => {
-    let settled = false
-    let refreshing = false
-    let graceTimer: ReturnType<typeof setTimeout> | undefined
-    let retryTimer: ReturnType<typeof setTimeout> | undefined
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined
-    let unsubscribe: (() => void) | undefined
-
-    const finish = (found: boolean, err?: unknown): void => {
-      if (settled) return
-      settled = true
-      if (graceTimer !== undefined) clearTimeout(graceTimer)
-      if (retryTimer !== undefined) clearTimeout(retryTimer)
-      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
-      unsubscribe?.()
-      signal?.removeEventListener('abort', onAbort)
-      if (err !== undefined) reject(err)
-      else resolve(found)
-    }
-
-    const checkNow = (): boolean => {
-      if (sessions.list.getSnapshot().byId[id]) {
-        finish(true)
-        return true
+): Promise<void> {
+  if (sessions.list.getSnapshot().byId[id]) return
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  const stop = new AbortController()
+  const combined = AbortSignal.any([stop.signal, AbortSignal.timeout(4_000), ...(signal ? [signal] : [])])
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let off: (() => void) | undefined
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const check = () => { if (sessions.list.getSnapshot().byId[id]) resolve() }
+      const onAbort = () => {
+        if (signal?.aborted) reject(new DOMException('Aborted', 'AbortError'))
+        else resolve()
       }
-      return false
-    }
-
-    const scheduleRefresh = (delayMs: number): void => {
-      if (settled) return
-      retryTimer = setTimeout(() => {
-        retryTimer = undefined
-        if (settled || checkNow()) return
-        if (refreshing) {
-          scheduleRefresh(80)
-          return
-        }
-        triggerRefresh()
-      }, delayMs)
-    }
-
-    const triggerRefresh = (): void => {
-      refreshing = true
-      void Promise.resolve()
-        .then(() => sessions.refresh())
-        .catch(() => {})
-        .finally(() => {
-          refreshing = false
-          if (!settled && !checkNow()) scheduleRefresh(80)
-        })
-    }
-
-    const onAbort = (): void => {
-      finish(false, new DOMException('Aborted', 'AbortError'))
-    }
-
-    unsubscribe = sessions.list.subscribe(() => {
-      checkNow()
+      off = sessions.list.subscribe(check)
+      combined.addEventListener('abort', onAbort, { once: true })
+      const poll = async (): Promise<void> => {
+        await sessions.refresh().catch(() => {})
+        check()
+        if (!combined.aborted) timer = setTimeout(() => { void poll() }, 80)
+      }
+      timer = setTimeout(() => { void poll() }, 60)
+      check()
     })
-    signal?.addEventListener('abort', onAbort, { once: true })
-    timeoutTimer = setTimeout(() => {
-      finish(Boolean(sessions.list.getSnapshot().byId[id]))
-    }, timeoutMs)
-    if (!checkNow()) {
-      graceTimer = setTimeout(() => {
-        graceTimer = undefined
-        if (!settled && !checkNow()) triggerRefresh()
-      }, 60)
-    }
-  })
+  } finally {
+    stop.abort()
+    if (timer !== undefined) clearTimeout(timer)
+    off?.()
+  }
 }
 
-/**
- * Retain a session immediately when already known (or in lightweight mocks),
- * waiting on the session catalog push/refresh loop only on `unknown session`.
- */
-export async function retainSessionWhenReady<
-  TId extends string,
-  TOptions,
-  TRef extends { release(): void },
->(
-  sessions: SessionCatalogLike<NoInfer<TId>, TOptions, TRef>,
+export async function retainWhenCataloged<TId extends string, TOptions, TRef>(
+  sessions: SessionListSource & { retain(id: NoInfer<TId>, options: TOptions): TRef },
   id: TId,
   options: TOptions,
   signal?: AbortSignal,
@@ -150,29 +86,9 @@ export async function retainSessionWhenReady<
   try {
     return sessions.retain(id, options)
   } catch (error) {
-    if (!isUnknownSessionError(error)) throw error
+    if (!(error instanceof Error && error.message.includes('unknown session'))) throw error
   }
-  await waitForSessionCatalogEntry(sessions, id, signal)
+  await waitForCatalogSession(sessions, id, signal)
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
   return sessions.retain(id, options)
-}
-
-/**
- * Ensure a newly created session is visible to `SessionManager` before calling
- * `uiWorkspace.openSession`, without forcing an eager cold directory scan.
- */
-export async function ensureSessionOpenable<TId extends string, TSource>(
-  sessions: SessionCatalogLike<NoInfer<TId>, { source: TSource }> | undefined,
-  id: TId,
-  source: TSource,
-): Promise<void> {
-  if (sessions === undefined || sessions.list.getSnapshot().byId[id]) return
-  try {
-    const ref = sessions.retain(id, { source })
-    ref.release()
-    return
-  } catch (error) {
-    if (!isUnknownSessionError(error)) return
-  }
-  await waitForSessionCatalogEntry(sessions, id, undefined, 4_000)
 }
