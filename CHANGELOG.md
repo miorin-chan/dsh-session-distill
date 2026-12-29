@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.3 — 2026-12-29
+
+- Simplify session catalog sync, tool labeling, and segment digest logic.
+- Fix preview session race and summary tool rendering.
+- Fix inline item toggle mounting and reveal pills when showing omitted.
+- Reuse portal, media, and style helpers from dsh-client-micro-ui.
+- Guard row-control hover and pair round corner-shape.
+- Fuse item selection into preview conversation and simplify engine.
+- Select turns and items to keep when distilling.
+
 ## 0.1.2 — 2026-12-28
 
 - Use the shared HTTP bridge to preview distilled conversations and create sessions.
