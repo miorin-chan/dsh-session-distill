@@ -64,13 +64,13 @@
     }
   },
   "scripts": {
-    "build": "npm run build:tools && node scripts/build.mjs",
+    "build": "pnpm run build:tools && node scripts/build.mjs",
     "build:tools": "tsc -p tsconfig.tools.json",
-    "prepare": "npm run build 1>&2",
+    "prepare": "pnpm run build 1>&2",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "npm run build && npm run test:unit --",
+    "test": "pnpm run build && pnpm run test:unit --",
     "test:unit": "node --test",
-    "check": "npm run build:tools && npm run test:unit && npm run typecheck && node scripts/build.mjs --check && node scripts/sync-types.mjs --check"
+    "check": "pnpm run build:tools && pnpm run test:unit && pnpm run typecheck && node scripts/build.mjs --check && node scripts/sync-types.mjs --check"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0",
