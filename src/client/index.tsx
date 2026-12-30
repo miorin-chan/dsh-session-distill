@@ -506,14 +506,16 @@ function rectFromElement(el: Element | null | undefined): DistillOriginRect | un
   }
 }
 
-export const inject = ['locale', 'slots']
+export const inject = ['locale', 'slots'] satisfies (keyof Context)[]
 
-export function apply(ctx: Context): void {
+type PluginContext = Pick<Context, (typeof inject)[number] | 'effect' | 'get' | 'inject'>
+
+export function apply(ctx: PluginContext): void {
   ctx.effect(() => ctx.locale.register(DISTILL_NS, distillLabels), 'dsh-session-distill: translations')
 
   const controller = createStageController()
-  const readOptional = <T,>(name: string): T | undefined =>
-    (ctx as { get?: (key: string) => unknown }).get?.(name) as T | undefined
+  const readOptional = <T,>(name: keyof Context & string): T | undefined =>
+    ctx.get?.(name) as T | undefined
 
   const getLocale = (): string => {
     const snap = (ctx.locale as { getSnapshot?: () => { readonly current?: string; readonly locale?: string } }).getSnapshot?.()
@@ -630,8 +632,8 @@ export function apply(ctx: Context): void {
   }), 'dsh-session-distill: full-window stage overlay host')
 
   if (typeof ctx.inject === 'function') {
-    ctx.inject(['commandUi'], scope => {
-      const commandUi = (scope as { commandUi?: CommandUiContract }).commandUi
+    ctx.inject(['commandUi'], (scope: Pick<Context, 'commandUi' | 'effect'>) => {
+      const commandUi: CommandUiContract | undefined = scope.commandUi
       const t = ctx.locale.bind?.(DISTILL_NS)
       if (commandUi === undefined || t === undefined) return
       scope.effect(() => registerDistillCommand({

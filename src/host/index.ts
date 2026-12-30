@@ -8,6 +8,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-session-query'
 import { registerFetchRoutes } from '@miorin/dsh-http-bridge/host'
@@ -26,14 +27,17 @@ export const inject = [
   'sessions',
   'workspaceRegistry',
   'sessionController',
-]
+] satisfies (keyof Context | 'workspaceRegistry')[]
 
-function readOptional<T>(ctx: Context, name: string): T | undefined {
-  return (ctx as { get?: (key: string) => unknown }).get?.(name) as T | undefined
+type Injected = (typeof inject)[number]
+type PluginContext = Pick<Context, (Injected & keyof Context) | 'effect' | 'get' | 'on'>
+
+function readOptional<K extends Injected & keyof DistillHostDeps>(ctx: PluginContext, name: K) {
+  return ctx.get?.(name) as DistillHostDeps[K] | undefined
 }
 
 /** Mount preview, ephemeral preview pool, and create endpoints on the Host connection router. */
-export function apply(ctx: Context): void {
+export function apply(ctx: PluginContext): void {
   const lifetime = new AbortController()
   const {
     handlePreview,
