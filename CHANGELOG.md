@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4 — 2026-12-30
+
+- Support DSH 0.4.1 and align the installation range and build dependencies with this release line.
+
 ## 0.1.3 — 2026-12-29
 
 - Simplify session catalog sync, tool labeling, and segment digest logic.
