@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.tools.json",
+  "compilerOptions": {
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "allowJs": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "noEmit": true
+  },
+  "include": [
+    "scripts/build.mts",
+    "scripts/sync-types.mts",
+    "scripts/shots.mts",
+    "scripts/shots/**/*.mts"
+  ]
+}
