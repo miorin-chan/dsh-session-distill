@@ -84,8 +84,8 @@ importers:
         specifier: 0.1.6
         version: 0.1.6
       '@miorin/dsh-plugin-test-kit':
-        specifier: link:../../packages/dsh-plugin-test-kit
-        version: link:../../packages/dsh-plugin-test-kit
+        specifier: 0.1.3
+        version: 0.1.3(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@miorin/dsh-readonly-conversation':
         specifier: 0.1.1
         version: 0.1.1
@@ -921,6 +921,21 @@ packages:
     resolution: {integrity: sha512-vGMN+HLAr0m13sBgyQK6YA68Oe+/mvWte2zKoCdITmY5Pia6FKiGSw5PiquGznmmjoF1RdeERL6WxrhnUXZNDw==}
     engines: {node: ^22.18.0 || >=24.11.0}
     hasBin: true
+
+  '@miorin/dsh-plugin-test-kit@0.1.3':
+    resolution: {integrity: sha512-LGg4ulNd6RvPJrqCtkT2fhTGQhoIFBkIKnE5CWJ3GUiecMSLXRUpcQdzzGRpH4XmI6ywcq1zq553Nx6ODzZZsA==}
+    engines: {node: ^22.18.0 || >=24.11.0}
+    peerDependencies:
+      jsdom: ^25.0.0 || ^26.0.0
+      react: ^18.3.0 || ^19.0.0
+      react-dom: ^18.3.0 || ^19.0.0
+    peerDependenciesMeta:
+      jsdom:
+        optional: true
+      react:
+        optional: true
+      react-dom:
+        optional: true
 
   '@miorin/dsh-readonly-conversation@0.1.1':
     resolution: {integrity: sha512-tKydB0mh3nua5c/RLgjMd7GQiq3cEOBJS/wfcmnCyyr8uJzf/y/syIk7NfUBzUnbCUdpzeaQ+erEFD358dO1Lw==}
@@ -1895,6 +1910,11 @@ snapshots:
   '@miorin/dsh-plugin-shots@0.1.6':
     dependencies:
       '@miorin/vitrine-shots': 0.1.0
+
+  '@miorin/dsh-plugin-test-kit@0.1.3(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+    optionalDependencies:
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
 
   '@miorin/dsh-readonly-conversation@0.1.1': {}
 

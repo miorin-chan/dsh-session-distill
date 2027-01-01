@@ -1,6 +1,6 @@
 {
   "name": "@miorin/dsh-session-distill",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "license": "MIT",
   "description": "Distill a conversation up to any completed turn into a structured new chat in the same workspace, leaving the original untouched.",
   "type": "module",
@@ -98,7 +98,7 @@
     "@miorin/dsh-client-micro-ui": "0.1.2",
     "@miorin/dsh-http-bridge": "0.1.0",
     "@miorin/dsh-plugin-shots": "0.1.6",
-    "@miorin/dsh-plugin-test-kit": "link:../../packages/dsh-plugin-test-kit",
+    "@miorin/dsh-plugin-test-kit": "0.1.3",
     "@miorin/dsh-readonly-conversation": "0.1.1",
     "@types/node": "22.20.5",
     "@types/react": "19.3.3",
