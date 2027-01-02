@@ -21,10 +21,10 @@ Bundle-specific rules for `dsh-session-distill`, supplementing the enclosing wor
 - Build and run the full check with:
 
   ```sh
-  npm run build
+  pnpm run build
   DSH_INSTALL_DIR="/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh" \
     DSH_NODE_EXECUTABLE="/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness" \
-    npm run check
+    pnpm run check
   ```
 
 - Format edited Markdown with `docs/scripts/reflow md <path>`; `prek` checks it at commit time.
