@@ -4,7 +4,7 @@
  *   src/host/index.ts          → index.js             ESM for the Host process
  *   src/client/index.ts(x)     → client.js            minified classic script for the Web module loader
  *                                client.js.map        its source map
- *   src/client/panel-chunk.*   → client.panel.js      optional lazy chunk (or `dsh.build.lazyChunk`)
+ *   src/client/panel-chunk.*   → client.panel.js      optional lazy chunk (or `dsh.build.lazyChunk` / `extraLazyChunks`)
  *                                client.panel.js.map  its source map
  *   src/lib/**\/*.ts           → lib/**\/*.js         private Host modules, when src/lib/ exists
  *   src/client/**\/*.ts        → lib/client/**\/*.js  optional Node test mirror (`dsh.build.clientMirror`)
@@ -22,6 +22,7 @@
  *   clientAlias          esbuild alias map for Client builds (`"package:<spec>"` resolves the package directory)
  *   clientStylesGlobal   two-pass unminified CSS-module bundle injected as `const <global> = "...";`
  *   lazyChunk            `{ entry, file?, global? }` for fixed-point shared-module chunk splitting
+ *   extraLazyChunks      `{ entry, file, global }[]` additional lazy chunks sharing the same client map
  *   bundledLib           `src/lib/` relative `.ts` paths bundled instead of compiled standalone
  *   externalRelativeLib  keep relative imports originating directly in `src/lib/` external for `bundledLib`
  *   extraHostBundles     `{ entry, file }[]` extra bundled Node ESM artifacts
@@ -46,25 +47,54 @@ type EsbuildApi = typeof import('esbuild')
 type Build = EsbuildApi['build']
 type Bundle = BuildResult<{ metafile: true, write: false }>
 
-export interface ClientSource {
+export interface LazyChunkTarget {
+  /** Source module of the lazy chunk (e.g. `src/client/panel-chunk.tsx`). */
+  readonly entry: string
+  /** File name of the lazy chunk written beside `outfile` (e.g. `client.panel.js`). */
+  readonly file: string
+  /** Global identifier injected into the root client entry (e.g. `__DSH_LOAD_PANEL__`). */
+  readonly global: string
+}
+
+export interface ClientBaseSource {
   /** Package name, which DSH uses as the module id. */
   readonly id: string
   /** Source module of the main client script (e.g. `client.js`). */
   readonly entry: string
-  /** Source module of the lazy chunk (e.g. `client.panel.js`). */
-  readonly panel: string
   /** Absolute path of the main client script. */
   readonly outfile: string
+}
+
+export interface SingleChunkClientSource extends ClientBaseSource {
+  /** Source module of the lazy chunk (e.g. `client.panel.js`). */
+  readonly panel: string
   /** File name of the lazy chunk written beside `outfile` (default `client.panel.js`). */
   readonly chunkFile?: string
   /** Global identifier injected into the root client entry (default `__DSH_LOAD_PANEL__`). */
   readonly globalName?: string
+  readonly chunks?: never
 }
+
+export interface MultiChunkClientSource extends ClientBaseSource {
+  /** Lazy chunks written beside `outfile`, each exposed through its global loader. */
+  readonly chunks: readonly LazyChunkTarget[]
+  readonly panel?: never
+  readonly chunkFile?: never
+  readonly globalName?: never
+}
+
+export type ClientSource = SingleChunkClientSource | MultiChunkClientSource
 
 export interface LazyChunkConfig {
   readonly entry: string
   readonly file?: string
   readonly global?: string
+}
+
+export interface ExtraLazyChunkConfig {
+  readonly entry: string
+  readonly file: string
+  readonly global: string
 }
 
 export interface ExtraHostBundleConfig {
@@ -84,6 +114,7 @@ export interface DshBuildConfig {
   readonly clientAlias?: Record<string, string>
   readonly clientStylesGlobal?: string
   readonly lazyChunk?: LazyChunkConfig
+  readonly extraLazyChunks?: readonly ExtraLazyChunkConfig[]
   readonly bundledLib?: readonly string[]
   readonly externalRelativeLib?: boolean
   readonly extraHostBundles?: readonly ExtraHostBundleConfig[]
@@ -355,24 +386,52 @@ async function bundle(
 }
 
 /**
- * Bundle a browser client and its on-demand chunk, each with a source map.
+ * Bundle a browser client and its on-demand chunks, each with a source map.
  *
- * A module that both files need stays in the main client so stateful singletons
- * such as stores exist only once; the chunk reads those exports through the
- * injected loader (`__DSH_LOAD_PANEL__` by default).
+ * A module that the main client and any chunk both need stays in the main client
+ * so stateful singletons such as stores exist only once; each chunk reads those
+ * exports through its injected loader (`__DSH_LOAD_PANEL__` by default).
  *
  * The files come in write order with the root client last: DSH derives the
  * revision in every URL from the root client, so a page never pairs a new client
  * with an old chunk.
  */
 export async function buildClient(build: Build, source: ClientSource, options: BuildOptions): Promise<OutputFile[]> {
-  const chunkFile = source.chunkFile ?? DEFAULT_CHUNK_FILE
-  const globalName = source.globalName ?? DEFAULT_CHUNK_GLOBAL
-  assertChunkFileName(chunkFile)
-  assertIdentifier(globalName, 'lazyChunk.global')
+  const chunks: readonly LazyChunkTarget[] = source.chunks !== undefined
+    ? source.chunks
+    : [{
+        entry: source.panel,
+        file: source.chunkFile ?? DEFAULT_CHUNK_FILE,
+        global: source.globalName ?? DEFAULT_CHUNK_GLOBAL,
+      }]
+  if (chunks.length === 0) {
+    throw new Error('buildClient requires at least one lazy chunk')
+  }
 
   // esbuild gives every file its real path, so a root reached through a link would match none of them.
   const root = realpathSync(options.absWorkingDir ?? process.cwd())
+  const clientBaseName = basename(source.outfile)
+  const seenFiles = new Set<string>([clientBaseName])
+  const seenGlobals = new Set<string>()
+  for (const chunk of chunks) {
+    assertChunkFileName(chunk.file)
+    if (chunk.file === clientBaseName) {
+      throw new Error(`Lazy chunk file cannot equal client outfile: ${JSON.stringify(chunk.file)}`)
+    }
+    if (seenFiles.has(chunk.file)) {
+      throw new Error(`Duplicate lazy chunk file name: ${JSON.stringify(chunk.file)}`)
+    }
+    seenFiles.add(chunk.file)
+    assertIdentifier(chunk.global, 'lazyChunk.global')
+    if (seenGlobals.has(chunk.global)) {
+      throw new Error(`Duplicate lazy chunk global: ${JSON.stringify(chunk.global)}`)
+    }
+    seenGlobals.add(chunk.global)
+    if (!existsSync(resolve(root, chunk.entry))) {
+      throw new Error(`Missing lazy chunk entry: ${chunk.entry}`)
+    }
+  }
+
   const allowedExternals = options.external
 
   const script = async (
@@ -412,28 +471,37 @@ window.__ModuleLoader__.load({ id: ${JSON.stringify(source.id)}, ${registration}
     return result
   }
 
-  // What the chunk takes from the client can pull more modules into the client, and the chunk
+  // What any chunk takes from the client can pull more modules into the client, and every chunk
   // then reads those from there as well. Repeat until the sets reach a fixed point.
   const files: string[] = []
   for (;;) {
-    const panel = await script(
-      source.panel,
-      resolve(dirname(source.outfile), chunkFile),
-      `chunk: ${JSON.stringify(chunkFile)}, factory: hostRequire => client => {
+    const names = files.length === 0
+      ? new Map<string, readonly string[]>()
+      : await exportsOf(build, files, { absWorkingDir: root, loader: options.loader ?? {} })
+    const chunkBundles = []
+    for (const chunk of chunks) {
+      const bundle = await script(
+        chunk.entry,
+        resolve(dirname(source.outfile), chunk.file),
+        `chunk: ${JSON.stringify(chunk.file)}, factory: hostRequire => client => {
   const require = id => client[id] ?? hostRequire(id);`,
-      {
-        plugin: clientModules(files, await exportsOf(build, files, { absWorkingDir: root, loader: options.loader ?? {} }), root),
-        allowChunkRefs: true,
-      },
-    )
+        {
+          plugin: clientModules(files, names, root),
+          allowChunkRefs: true,
+        },
+      )
+      chunkBundles.push({ file: chunk.file, global: chunk.global, bundle })
+    }
     const client = await script(
       source.entry,
       source.outfile,
       'factory: require => {',
-      { plugin: panelLoader(files, panel, root, chunkFile, globalName), inject: [LINK] },
+      { plugin: panelLoader(files, chunkBundles, root), inject: [LINK] },
     )
     const added = sourceFiles(client).filter((file) => !files.includes(file))
-    if (added.length === 0) return [...mapFirst(panel), ...mapFirst(client)]
+    if (added.length === 0) {
+      return [...chunkBundles.flatMap(({ bundle }) => mapFirst(bundle)), ...mapFirst(client)]
+    }
     files.push(...added.sort())
   }
 }
@@ -495,29 +563,39 @@ function clientModules(files: readonly string[], names: ReadonlyMap<string, read
   }
 }
 
-/** Define the chunk loader global, passing the chunk every export it requests from the client. */
+/** Define one loader global per chunk, sharing a deduplicated map of exports from the client. */
 function panelLoader(
   files: readonly string[],
-  panel: Bundle,
+  chunkBundles: readonly { readonly file: string, readonly global: string, readonly bundle: Bundle }[],
   root: string,
-  chunkFile: string,
-  globalName: string,
 ): Plugin {
-  const requests = Object.values(panel.metafile.outputs).flatMap(({ imports }) => imports.flatMap(({ path }) => {
-    const [, index, name] = /^(\d+)\.(.+)$/.exec(path) ?? []
-    return name === undefined ? [] : [{ path, name, file: files[Number(index)] }]
-  }))
-  const contents = `
-${requests.map(({ file, name }, index) => `import { ${name} as v${index} } from "./${file}"`).join('\n')}
-const client = {
-${requests.map(({ path, name }, index) => `  "${path}": { ${name === 'default' ? '__esModule: true, ' : ''}get ${name}() { return v${index} } },`).join('\n')}
+  const requestByPath = new Map<string, { readonly path: string, readonly name: string, readonly file: string }>()
+  for (const { bundle } of chunkBundles) {
+    for (const { imports } of Object.values(bundle.metafile.outputs)) {
+      for (const { path } of imports) {
+        if (requestByPath.has(path)) continue
+        const [, index, name] = /^(\d+)\.(.+)$/.exec(path) ?? []
+        if (name === undefined) continue
+        requestByPath.set(path, { path, name, file: files[Number(index)] })
+      }
+    }
+  }
+  const requests = [...requestByPath.values()]
+  const imports = requests.map(({ file, name }, index) => `import { ${name} as v${index} } from "./${file}"`).join('\n')
+  const clientEntries = requests.map(({ path, name }, index) => (
+    `  ${JSON.stringify(path)}: { ${name === 'default' ? '__esModule: true, ' : ''}get ${name}() { return v${index} } },`
+  )).join('\n')
+  const loaders = chunkBundles.map(({ file, global }, index) => `let __dshCached_${index}
+const __dshPrefetch_${index} = async () => require.async(${JSON.stringify(`./${file}`)})
+export const ${global} = Object.assign(async () => {
+  const define = await __dshPrefetch_${index}()
+  return __dshCached_${index} ??= define(__dshClient)
+}, { prefetch: __dshPrefetch_${index} })`).join('\n')
+  const contents = `${imports}
+const __dshClient = {
+${clientEntries}
 }
-let panel
-const prefetch = async () => require.async(${JSON.stringify(`./${chunkFile}`)})
-export const ${globalName} = Object.assign(async () => {
-  const define = await prefetch()
-  return panel ??= define(client)
-}, { prefetch })`
+${loaders}`
   return {
     name: LINK,
     setup(context) {
@@ -553,8 +631,9 @@ export async function buildPlugin(inputRoot: string, options: BuildPluginOptions
   if (buildConfig.clientStylesGlobal !== undefined) {
     assertIdentifier(buildConfig.clientStylesGlobal, 'dsh.build.clientStylesGlobal')
   }
-  if (buildConfig.clientStylesGlobal !== undefined && buildConfig.lazyChunk !== undefined) {
-    throw new Error('dsh.build.clientStylesGlobal cannot be combined with dsh.build.lazyChunk')
+  const extraLazyChunks = buildConfig.extraLazyChunks ?? []
+  if (buildConfig.clientStylesGlobal !== undefined && (buildConfig.lazyChunk !== undefined || extraLazyChunks.length > 0)) {
+    throw new Error('dsh.build.clientStylesGlobal cannot be combined with lazy chunks')
   }
 
   const targets: BuildArtifact[] = []
@@ -580,23 +659,44 @@ export async function buildPlugin(inputRoot: string, options: BuildPluginOptions
   if (configuredChunk !== undefined && !existsSync(panelEntry!)) {
     throw new Error(`Missing lazy chunk entry: ${configuredChunk.entry}`)
   }
+  for (const extra of extraLazyChunks) {
+    if (!existsSync(resolve(root, extra.entry))) {
+      throw new Error(`Missing lazy chunk entry: ${extra.entry}`)
+    }
+  }
   if (configuredChunk !== undefined && clientEntry === undefined) {
     throw new Error('dsh.build.lazyChunk requires a Client entry under src/client/index.ts(x)')
   }
+  if (extraLazyChunks.length > 0 && clientEntry === undefined) {
+    throw new Error('dsh.build.extraLazyChunks requires a Client entry under src/client/index.ts(x)')
+  }
+
+  const lazyChunks: LazyChunkTarget[] = [
+    ...(panelEntry !== undefined
+      ? [{
+          entry: panelEntry,
+          file: configuredChunk?.file ?? DEFAULT_CHUNK_FILE,
+          global: configuredChunk?.global ?? DEFAULT_CHUNK_GLOBAL,
+        }]
+      : []),
+    ...extraLazyChunks.map((extra) => ({
+      entry: resolve(root, extra.entry),
+      file: extra.file,
+      global: extra.global,
+    })),
+  ]
 
   if (clientEntry !== undefined) {
     const absClientOutfile = resolve(root, clientOutfile)
-    if (panelEntry !== undefined) {
+    if (lazyChunks.length > 0) {
       if (buildConfig.clientStylesGlobal !== undefined) {
-        throw new Error('dsh.build.clientStylesGlobal cannot be combined with a lazy panel chunk')
+        throw new Error('dsh.build.clientStylesGlobal cannot be combined with lazy chunks')
       }
       const files = await buildClient(build, {
         id: pkg.name,
         entry: clientEntry,
-        panel: panelEntry,
+        chunks: lazyChunks,
         outfile: absClientOutfile,
-        chunkFile: configuredChunk?.file ?? DEFAULT_CHUNK_FILE,
-        globalName: configuredChunk?.global ?? DEFAULT_CHUNK_GLOBAL,
       }, {
         absWorkingDir: root,
         target: clientTarget,
