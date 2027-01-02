@@ -21,8 +21,8 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react'
-import { prefersReducedMotion } from '@miorin/dsh-client-micro-ui/media'
-import { createPortal } from '@miorin/dsh-client-micro-ui/portal'
+import { prefersReducedMotion } from '@miorin/workbench-ui/media'
+import { createPortal } from '@miorin/workbench-ui/portal'
 import type { ISessions, SessionReference, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { UseChat } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ConversationViewsProps } from '@deepseek-ai/dsh-client-ui-conversation/client'

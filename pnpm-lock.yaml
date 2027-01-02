@@ -74,9 +74,6 @@ importers:
       '@deepseek-ai/dsh-session-query':
         specifier: 0.4.1-alpha.2
         version: 0.4.1-alpha.2(eac62b0355366eece3ccc566f05be7eb)
-      '@miorin/dsh-client-micro-ui':
-        specifier: 0.1.2
-        version: 0.1.2(react@19.3.1)
       '@miorin/dsh-http-bridge':
         specifier: 0.1.0
         version: 0.1.0
@@ -89,6 +86,9 @@ importers:
       '@miorin/dsh-readonly-conversation':
         specifier: 0.1.1
         version: 0.1.1
+      '@miorin/workbench-ui':
+        specifier: 0.1.1
+        version: 0.1.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@types/node':
         specifier: 22.20.5
         version: 22.20.5
@@ -904,15 +904,6 @@ packages:
     resolution: {integrity: sha512-hloP58zRVCRSpgDxmqCWJNlizAlUgJFqG2ypq79DCvyv9tHjRYMDOcPFjzfl/A1/YxDvRCZz8wvZvmapQnKwFQ==}
     engines: {node: '>=12'}
 
-  '@miorin/dsh-client-micro-ui@0.1.2':
-    resolution: {integrity: sha512-y2R2fa/HA51eoxfhWe0wISaIn7ns4dpfvMXDZlONDe6+gkDKTAolVWcgZJcHztxHSjY7eKhcPPn6+ANtfrxm+Q==}
-    engines: {node: ^22.18.0 || >=24.11.0}
-    peerDependencies:
-      react: ^18.3.0 || ^19.0.0
-    peerDependenciesMeta:
-      react:
-        optional: true
-
   '@miorin/dsh-http-bridge@0.1.0':
     resolution: {integrity: sha512-02V5r4sP9oNd2WmQR5/uyxKd7ELdz9Uxl+L5OWKJ/TNdgC2UanCP/M84tb4YtSypHdslyPAENYVCMyljLRbv0g==}
     engines: {node: ^22.18.0 || >=24.11.0}
@@ -944,6 +935,18 @@ packages:
   '@miorin/vitrine-shots@0.1.0':
     resolution: {integrity: sha512-DRm2NtggxWmy9OhUyF30p4dKk1dnL8W9BiEaCQP6Eye+JOZBESWrNQmeLJIAdIZJdxC1cAucgbZ7xJSBZ5A2Xw==}
     engines: {node: ^22.18.0 || >=24.11.0}
+
+  '@miorin/workbench-ui@0.1.1':
+    resolution: {integrity: sha512-mZV4gzy9XYtUdIqiWm0A/FZShh5FtH/gtXNbFh9SqBLbqTgEXZUaqUZZpoUV0LMz4SYCsGecuZy3J+Hlzi+bFw==}
+    engines: {node: ^22.18.0 || >=24.11.0}
+    peerDependencies:
+      react: ^18.3.0 || ^19.0.0
+      react-dom: ^18.3.0 || ^19.0.0
+    peerDependenciesMeta:
+      react:
+        optional: true
+      react-dom:
+        optional: true
 
   '@standard-schema/spec@1.1.0':
     resolution: {integrity: sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==}
@@ -1901,10 +1904,6 @@ snapshots:
     dependencies:
       jsbi: 4.3.2
 
-  '@miorin/dsh-client-micro-ui@0.1.2(react@19.3.1)':
-    optionalDependencies:
-      react: 19.3.1
-
   '@miorin/dsh-http-bridge@0.1.0': {}
 
   '@miorin/dsh-plugin-shots@0.1.6':
@@ -1919,6 +1918,11 @@ snapshots:
   '@miorin/dsh-readonly-conversation@0.1.1': {}
 
   '@miorin/vitrine-shots@0.1.0': {}
+
+  '@miorin/workbench-ui@0.1.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+    optionalDependencies:
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
 
   '@standard-schema/spec@1.1.0': {}
 
