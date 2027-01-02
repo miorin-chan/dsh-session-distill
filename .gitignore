@@ -1,5 +1,5 @@
-# BEGIN COMMON GITIGNORE (tools/common-gitignore.mts)
-# Generated from tools/common-gitignore.mts — do not edit between markers.
+# BEGIN COMMON GITIGNORE
+# Managed common ignore block — do not edit between markers.
 
 # OS metadata
 .DS_Store
